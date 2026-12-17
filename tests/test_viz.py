@@ -59,6 +59,36 @@ def test_animation_and_save(sim, tmp_path):
     viz.save_animation(sim.snapshots, str(p), fps=4)
     assert p.exists() and p.stat().st_size > 0
 
+
+@pytest.mark.parametrize("bins", [20, 25])
+def test_nearly_constant_curvature_histograms(bins):
+    from types import SimpleNamespace
+
+    # Directed C10 with chord 0 -> 4 and node-specific beta: all 11 edges
+    # have curvature -21/65 up to floating-point roundoff.
+    values = [-0.3230769230769226, -0.32307692307692326] + [-21 / 65] * 9
+    result = SimpleNamespace(values=dict(enumerate(values)), resolved=None)
+    run = SimpleNamespace(ok=True, outcome=result, label="C10")
+    fig, (left, right) = matplotlib.pyplot.subplots(1, 2)
+    try:
+        viz.plot_curvature_histogram(values, ax=left, bins=bins)
+        viz.plot_curvature_comparison(SimpleNamespace(runs=[run]), ax=right, bins=bins)
+        for ax in (left, right):
+            assert len(ax.patches) == bins
+            assert [p.get_height() for p in ax.patches if p.get_height()] == [11]
+    finally:
+        matplotlib.pyplot.close(fig)
+
+
+def test_narrow_but_resolvable_curvature_histogram():
+    fig = viz.plot_curvature_histogram([0.25, 0.25 + 1e-10])
+    try:
+        counts = [p.get_height() for p in fig.axes[0].patches]
+        assert counts[0] == counts[-1] == 1
+    finally:
+        matplotlib.pyplot.close(fig)
+
+
 def test_curvature_wise_and_flow_wise_plots(sim):
     import networkx as nx
 

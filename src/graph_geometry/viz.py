@@ -19,6 +19,9 @@ matplotlib-free; use ``from graph_geometry import viz``.
 
 from __future__ import annotations
 
+import math
+from numbers import Integral
+
 import networkx as nx
 
 try:
@@ -225,6 +228,23 @@ def plot_graph(G, pos=None, ax=None, title=None, weight_attr="weight",
     return fig
 
 
+def _curvature_hist_range(values, bins):
+    """Keep bin boundaries distinct when curvatures differ only by roundoff."""
+    if not values or not isinstance(bins, Integral) or bins <= 0:
+        return None
+    lo, hi = min(values), max(values)
+    scale = max(abs(lo), abs(hi))
+    if not math.isfinite(scale) or hi - lo > bins * math.ulp(scale):
+        return None
+    # Like NumPy's constant-data range, but centre a bin on the cluster
+    # even for an even bin count. Leave the underlying values untouched.
+    half_width = 0.5 * max(1.0, scale)
+    center = lo + (hi - lo) / 2
+    if bins % 2 == 0:
+        center += half_width / bins
+    return center - half_width, center + half_width
+
+
 def plot_curvature_histogram(result, ax=None, bins=25, color=None, title=None,
                              figsize=(5.2, 4.0)):
     """Histogram of one curvature result (a ``CurvatureResult`` or ``{edge: kappa}``).
@@ -235,7 +255,8 @@ def plot_curvature_histogram(result, ax=None, bins=25, color=None, title=None,
     fig, ax, standalone = _axes(ax, figsize)
     values = _values(result)
     color = color or _definition_color(getattr(result, "resolved", None))
-    ax.hist(values, bins=bins, color=color, edgecolor="white", alpha=0.9)
+    ax.hist(values, bins=bins, range=_curvature_hist_range(values, bins),
+            color=color, edgecolor="white", alpha=0.9)
     ax.axvline(0.0, color="grey", lw=0.8, ls="--")
     ax.set_xlabel("curvature")
     ax.set_ylabel("count")
@@ -252,7 +273,9 @@ def plot_curvature_comparison(comparison, ax=None, bins=25, figsize=(7, 3.2)):
     for run in comparison.runs:
         if not run.ok:
             continue
-        ax.hist(_values(run.outcome), bins=bins, alpha=0.5, label=run.label,
+        values = _values(run.outcome)
+        ax.hist(values, bins=bins, range=_curvature_hist_range(values, bins),
+                alpha=0.5, label=run.label,
                 color=_definition_color(run.outcome.resolved))
     ax.axvline(0.0, color="grey", lw=0.8, ls="--")
     ax.set_xlabel("curvature")
