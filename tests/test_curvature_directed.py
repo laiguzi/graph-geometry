@@ -295,7 +295,7 @@ def test_double_cover_rejects_undirected():
 # Regression: kappa was 1 - W1 with no division by d(x,y), so a non-unit
 # distance rescaled the curvature instead of leaving it fixed. On C4 with every
 # distance d it read 1 - 3d, giving -29 at d = 10 and breaking the [-2, 1]
-# bound. See RicciFlow-Computation.md, "Eidi-Jost normalises by d(x,y)".
+# bound.
 
 
 def _uniform_cycle(n, dist=1.0, weight=1.0):

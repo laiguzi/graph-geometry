@@ -1,10 +1,4 @@
-"""Release identity: the version must agree everywhere it is declared.
-
-Regression for an audit finding that `pyproject.toml`, `CITATION.cff` and
-`graph_geometry.__version__` disagreed. A DOI and a citation are
-attached to a version string, so a package that misreports its own version
-cannot be cited reliably.
-"""
+"""Check that the package and citation versions agree."""
 
 import re
 from pathlib import Path

@@ -1,10 +1,4 @@
-"""Input validation: the checks that stop a bad graph before any solver runs.
-
-Regression tests for the defects recorded in RicciFlow-Computation.md under
-"Curvature input validation is centralized and mandatory". Each case below used
-to either return a plausible-looking number, or fail with an exception from
-inside NetworkX / POT that named nothing useful.
-"""
+"""Validate graph inputs before invoking the solvers."""
 
 import math
 

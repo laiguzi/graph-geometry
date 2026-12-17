@@ -1,12 +1,4 @@
-"""The Streamlit UI is generated from the registry, not from a hard-coded list.
-
-These run the real ``app.py`` headlessly through Streamlit's ``AppTest``. The
-claim under test is the one the plugin architecture exists to support: a
-curvature registered by a user appears in the interface, with its own
-parameters, without any edit to ``app.py``.
-
-Skipped unless the ``[app]`` extra is installed.
-"""
+"""Headless Streamlit tests for the registry and the four analysis tabs."""
 
 import pytest
 
@@ -24,25 +16,28 @@ APP = Path(__file__).resolve().parents[1] / "app.py"
 
 @pytest.fixture(autouse=True)
 def _allow_plugins(monkeypatch):
-    """Exercise the local tool, where plugin loading is enabled.
-
-    ``app.py`` gates the plugin loader behind ``GG_ALLOW_PLUGINS`` so that a
-    publicly reachable deployment does not execute a file named by a visitor.
-    The tests here cover the loader itself; the gate is covered by
-    ``test_plugin_loader_is_disabled_by_default``.
-    """
+    """Enable trusted plugins except in tests for the default deployment."""
     monkeypatch.setenv("GG_ALLOW_PLUGINS", "1")
 
 
-def _run():
-    at = AppTest.from_file(str(APP), default_timeout=60)
+def _switch(at, tab):
+    # Streamlit AppTest exposes the selected tab through keyed session state.
+    at.session_state["analysis_tab"] = tab
     at.run()
     assert not at.exception, at.exception
+    assert at.session_state["analysis_tab"] == tab
     return at
 
 
+def _run(tab="Curvature"):
+    at = AppTest.from_file(str(APP), default_timeout=60)
+    at.run()
+    assert not at.exception, at.exception
+    return _switch(at, tab) if tab != "Curvature" else at
+
+
 def _curvature_select(at):
-    """The curvature selectbox is the one whose options are CurvatureSpecs."""
+    """The curvature selectbox is the one shared by the single-method analyses."""
     for sb in at.selectbox:
         if sb.label == "Curvature":
             return sb
@@ -100,12 +95,12 @@ def test_a_user_plugin_appears_without_touching_app_py():
         gg.unregister_curvature("paper_demo_kappa")
 
 
-# ── parameter widgets come from the compute signature ───────────────────────
+# ── Parameter widgets ───────────────────────────────────────────────────────
 
 
 def test_selecting_ollivier_exposes_its_alpha_parameter():
     at = _run()
-    _curvature_select(at).set_value(gg.CURVATURE_REGISTRY["ollivier"]).run()
+    _curvature_select(at).set_value("ollivier").run()
     assert not at.exception, at.exception
     assert any(s.label == "alpha" for s in at.slider), \
         [s.label for s in at.slider]
@@ -122,7 +117,7 @@ def test_a_plugins_own_parameter_becomes_a_widget():
     try:
         at = _run()
         _curvature_select(at).set_value(
-            gg.CURVATURE_REGISTRY["paper_demo_kappa2"]).run()
+            "paper_demo_kappa2").run()
         assert not at.exception, at.exception
         widgets = [w.label for w in at.number_input] + [w.label for w in at.slider]
         assert "scale" in widgets, widgets
@@ -149,7 +144,7 @@ def test_a_declared_parameter_schema_drives_the_widget_and_its_bounds():
     try:
         at = _run()
         _curvature_select(at).set_value(
-            gg.CURVATURE_REGISTRY["paper_demo_kappa3"]).run()
+            "paper_demo_kappa3").run()
         assert not at.exception, at.exception
         gain = [s for s in at.slider if s.label == "gain"]
         assert gain and gain[0].value == pytest.approx(0.25)
@@ -160,7 +155,7 @@ def test_a_declared_parameter_schema_drives_the_widget_and_its_bounds():
 def test_forman_exposes_no_ot_parameters():
     """A combinatorial method declares no alpha/kernel, so none are rendered."""
     at = _run()
-    _curvature_select(at).set_value(gg.CURVATURE_REGISTRY["forman_directed"]).run()
+    _curvature_select(at).set_value("forman_directed").run()
     assert not at.exception, at.exception
     assert not any(s.label == "alpha" for s in at.slider)
 
@@ -209,13 +204,13 @@ def test_plugin_loader_reports_a_bad_path_instead_of_crashing():
 
 
 def test_comparison_offers_every_registered_method():
-    at = _run()
+    at = _run("Compare curvatures")
     options = set(at.multiselect(key="cmp_methods").options)
     assert options == {_label_of(n) for n in gg.CURVATURE_REGISTRY}
 
 
 def test_comparison_runs_and_produces_a_downloadable_table():
-    at = _run()
+    at = _run("Compare curvatures")
     names = ["forman_directed", "augmented_forman_directed"]
     at.multiselect(key="cmp_methods").set_value(names).run()
     at.button(key="cmp_run").click().run()
@@ -232,7 +227,7 @@ def test_comparison_runs_and_produces_a_downloadable_table():
 def test_comparison_survives_a_method_that_cannot_run_here():
     """The undirected default graph has no OT problem; force one via edge input."""
     at = AppTest.from_file(str(APP), default_timeout=60)
-    at.run()
+    _switch(at, "Compare curvatures")
     at.radio(key="graph_source").set_value("Enter edges").run()
     at.text_area(key="edge_text").set_value("0 1\n1 2\n2 0\n0 3\n1 3\n2 4").run()
     at.multiselect(key="cmp_methods").set_value(["lin_lu_yau", "eidi_jost"]).run()
@@ -259,7 +254,7 @@ def test_edge_input_accepts_weight_distance_and_node_values():
 
 def test_upload_uses_the_package_multicolumn_parser():
     """A numeric weight/distance upload must not go through nx.read_edgelist."""
-    at = _run()
+    at = _run("Ricci flow")
     at.radio(key="graph_source").set_value("Upload file").run()
     uploader = at.get("file_uploader")[0]
     uploader.upload(
@@ -281,12 +276,13 @@ def test_upload_uses_the_package_multicolumn_parser():
 
 
 def test_changing_the_graph_invalidates_simulation_and_comparison_results():
-    at = _run()
+    at = _run("Ricci flow")
     _by_label(at.number_input, "Iterations").set_value(1).run()
     at.button(key="run_flow").click().run()
     assert at.session_state["done"] is True
     assert at.session_state["sim"] is not None
 
+    _switch(at, "Compare curvatures")
     at.multiselect(key="cmp_methods").set_value(
         ["forman_directed", "augmented_forman_directed"]).run()
     at.button(key="cmp_run").click().run()
@@ -300,7 +296,7 @@ def test_changing_the_graph_invalidates_simulation_and_comparison_results():
 
 
 def test_changing_a_flow_parameter_invalidates_only_the_simulation():
-    at = _run()
+    at = _run("Ricci flow")
     _by_label(at.number_input, "Iterations").set_value(1).run()
     at.button(key="run_flow").click().run()
     assert at.session_state["done"] is True
@@ -313,7 +309,7 @@ def test_changing_a_flow_parameter_invalidates_only_the_simulation():
 
 @pytest.mark.parametrize("interval", [1, 2])
 def test_exhausted_final_snapshot_renders_without_a_convergence_value(interval):
-    at = _run()
+    at = _run("Ricci flow")
     _by_label(at.selectbox, "Graph").set_value("🔀 Two K₄ + bridge (dir.)").run()
     # With interval 2 the history contains a nonempty state's spread, which
     # must not be displayed as the final empty graph's spread.
@@ -337,9 +333,9 @@ def test_exhausted_final_snapshot_renders_without_a_convergence_value(interval):
 
 
 def test_formula_error_keeps_the_trajectory_visible_in_the_interface():
-    at = _run()
+    at = _run("Ricci flow")
     _by_label(at.selectbox, "Graph").set_value("── Two K₄ + bridge").run()
-    _curvature_select(at).set_value(gg.CURVATURE_REGISTRY["ollivier"]).run()
+    _curvature_select(at).set_value("ollivier").run()
     _by_label(at.selectbox, "Flow equation").set_value("Custom (expression)").run()
     _by_label(at.text_input, "Flow expression").set_value("eta*exp(q)").run()
     _by_label(at.number_input, "Step").set_value(1.0).run()
@@ -357,7 +353,7 @@ def test_formula_error_keeps_the_trajectory_visible_in_the_interface():
 
 
 def test_scientific_notation_and_log10_run_from_the_interface():
-    at = _run()
+    at = _run("Ricci flow")
     _by_label(at.selectbox, "Flow equation").set_value("Custom (expression)").run()
     _by_label(at.text_input, "Flow expression").set_value("-1e-3*log10(q+1)").run()
     at.button(key="run_flow").click().run()
@@ -366,15 +362,7 @@ def test_scientific_notation_and_log10_run_from_the_interface():
     assert at.session_state["sim"].result.iterations_completed >= 1
 
 
-# ── computing curvature in the UI, without running a flow ───────────────────
-# The UI used to expose curvature only as a by-product of a flow run or inside
-# the comparison expander. These pin the standalone workflow, including the
-# edges/all-pairs distinction that separates the transport family from the
-# combinatorial one.
-
-
-def _curvature_section(at):
-    return at.expander[0]
+# ── Standalone curvature ──────────────────────────────────────────────────────
 
 
 def test_the_curvature_section_offers_every_registered_definition():
@@ -411,34 +399,53 @@ def test_all_pairs_is_disabled_for_a_combinatorial_definition():
     at = _run()
     at.selectbox(key="cur_name").set_value("Forman-Ricci (directed)").run()
     assert at.radio(key="cur_scope").disabled
-    # and computing on edges still works
     at = at.button(key="cur_run").click().run()
     assert not at.exception
     assert {m.label for m in at.metric} >= {"count", "min", "max", "mean"}
 
 
-def test_curvature_widgets_do_not_collide_with_the_flow_widgets():
-    """Both sections build parameter widgets from the same registry spec.
-
-    They shared a key prefix at first, which made Streamlit raise
-    StreamlitDuplicateElementKey and blanked the whole page.
-    """
+def test_navigation_has_one_run_action_and_one_process_setting():
     at = _run()
-    assert not at.exception
-    at.selectbox(key="cur_name").set_value("Lin-Lu-Yau").run()
-    assert not at.exception
+    tabs = ["Curvature", "Compare curvatures", "Ricci flow", "Compare flows"]
+    assert [t.label for t in at.tabs] == tabs
+    assert at.session_state["analysis_tab"] == tabs[0]
+    for tab, key in zip(tabs, ["cur_run", "cmp_run", "run_flow", "fcmp_run"]):
+        _switch(at, tab)
+        assert [(b.key, b.label) for b in at.button] == [(key, "Run")]
+        assert _by_label(at.number_input, "Processes").key == "processes"
+        assert len([s for s in at.selectbox if s.label == "Curvature"]) == int(tab != tabs[1])
+        assert bool(at.multiselect) == tab.startswith("Compare")
+        assert any(n.label == "Step" for n in at.number_input) == (tab in tabs[2:])
 
 
-def test_both_sections_expose_a_process_count():
-    """`proc` was accepted by the engine and the simulator but had no control."""
+def test_shared_settings_survive_switching_tasks_and_drive_the_run():
     at = _run()
-    keys = {n.key for n in at.number_input}
-    assert "cur_proc" in keys, "curvature section has no Processes control"
-    assert "flow_proc" in keys, "flow section has no Processes control"
+    at.selectbox(key="cur_name").set_value("Ollivier").run()
+    at.slider(key="curv_ollivier_alpha").set_value(0.25).run()
+    at.radio(key="cur_scope").set_value("All node pairs").run()
+    _switch(at, "Compare curvatures")
+    assert not at.slider
+    _switch(at, "Compare flows")
+    at.number_input(key="iterations").set_value(2).run()
+    at.number_input(key="step").set_value(0.01).run()
+    _switch(at, "Ricci flow")
+    assert _by_label(at.slider, "alpha").value == 0.25
+    assert at.number_input(key="iterations").value == 2
+    assert at.number_input(key="step").value == 0.01
+    at.button(key="run_flow").click().run()
+    assert not at.exception
+    assert at.session_state["sim"].resolved.method == "ollivier"
+    assert at.session_state["sim"].resolved.to_dict()["parameters"]["alpha"] == 0.25
+    assert at.session_state["cur_values"] is None
+    _switch(at, "Curvature")
+    assert at.radio(key="cur_scope").value == "All node pairs"
+    at.slider(key="curv_ollivier_alpha").set_value(0.4).run()
+    _switch(at, "Ricci flow")
+    assert at.session_state["sim"] is None
 
 
 def test_flow_results_expose_snapshot_aligned_edge_trajectories():
-    at = _run()
+    at = _run("Ricci flow")
     _by_label(at.number_input, "Iterations").set_value(2).run()
     at = at.button(key="run_flow").click().run()
     assert not at.exception, at.exception
@@ -463,7 +470,7 @@ def _run_flow_on(at, edge_text, iterations=2, directed=True):
 
 
 def test_trajectory_view_labels_the_evolving_role_and_uses_the_package_export():
-    at = _run()
+    at = _run("Ricci flow")
     _by_label(at.selectbox, "Flow mode").set_value("Evolve distance, weight fixed").run()
     at = _run_flow_on(at, "0 1\n1 2\n2 0\n1 0\n2 1\n0 2")
     assert "Edge distance" in at.segmented_control(key="trajectory_quantity").options
@@ -478,7 +485,7 @@ def test_trajectory_view_does_not_draw_hundreds_of_lines_by_default():
     import app  # noqa: F401  (only for the threshold constant)
 
     edges = "\n".join(f"{i} {j}" for i in range(12) for j in range(12) if i < j)
-    at = _run_flow_on(_run(), edges, iterations=1, directed=False)
+    at = _run_flow_on(_run("Ricci flow"), edges, iterations=1, directed=False)
     assert at.session_state["sim"].initial_graph.number_of_edges() > app.TRAJECTORY_EDGE_LIMIT
     assert at.radio(key="trajectory_scope").value == "Selected edges"
 
@@ -496,7 +503,7 @@ def test_trajectory_view_does_not_draw_hundreds_of_lines_by_default():
 
 def test_curvature_computes_with_more_than_one_process():
     at = _run()
-    at.number_input(key="cur_proc").set_value(2).run()
+    at.number_input(key="processes").set_value(2).run()
     at = at.button(key="cur_run").click().run()
     assert not at.exception
     assert int({m.label: m.value for m in at.metric}["count"].replace(",", "")) > 0
@@ -610,18 +617,21 @@ def test_changing_the_process_count_invalidates_standalone_and_flow_results():
     at = _run()
     at.button(key="cur_run").click().run()
     assert at.session_state["cur_values"] is not None
-    at.number_input(key="cur_proc").set_value(2).run()
+    at.number_input(key="processes").set_value(2).run()
     assert at.session_state["cur_values"] is None
 
+    _switch(at, "Ricci flow")
+    assert at.number_input(key="processes").value == 2
+    at.number_input(key="processes").set_value(1).run()
     _by_label(at.number_input, "Iterations").set_value(1).run()
     at.button(key="run_flow").click().run()
     assert at.session_state["sim"] is not None
-    at.number_input(key="flow_proc").set_value(2).run()
+    at.number_input(key="processes").set_value(2).run()
     assert at.session_state["sim"] is None
 
 
 def test_flow_run_records_the_resolved_configuration():
-    at = _run()
+    at = _run("Ricci flow")
     _by_label(at.number_input, "Iterations").set_value(1).run()
     at.button(key="run_flow").click().run()
     assert not at.exception, at.exception
@@ -634,7 +644,7 @@ def test_flow_run_records_the_resolved_configuration():
 
 
 def test_flow_equations_can_be_compared_in_the_interface():
-    at = _run()
+    at = _run("Compare flows")
     _by_label(at.number_input, "Iterations").set_value(3).run()
     at.multiselect(key="fcmp_equations").set_value(["normalized", "additive"]).run()
     at.text_input(key="fcmp_expression").set_value("-eta*tanh(kappa - kbar)*w").run()
@@ -647,3 +657,102 @@ def test_flow_equations_can_be_compared_in_the_interface():
 
     _by_label(at.number_input, "Step").set_value(0.02).run()   # a shared setting changed
     assert at.session_state["fcmp"] is None
+
+
+def test_invalid_flow_expression_does_not_block_curvature():
+    at = _run("Ricci flow")
+    _by_label(at.selectbox, "Flow equation").set_value("Custom (expression)").run()
+    _by_label(at.text_input, "Flow expression").set_value("eta * (").run()
+    assert not at.exception
+    assert at.button(key="run_flow").disabled
+    assert any("Invalid flow expression" in error.value for error in at.error)
+    _switch(at, "Curvature")
+    assert not at.error
+    at.button(key="cur_run").click().run()
+    assert not at.exception
+    assert at.session_state["cur_values"]
+
+
+def test_upload_waits_for_a_file_and_clears_previous_results():
+    at = _run()
+    at.button(key="cur_run").click().run()
+    assert at.session_state["cur_values"]
+    at.radio(key="graph_source").set_value("Upload file").run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["cur_values"] is None
+    assert not at.get("bidi_component")
+    assert not any(b.key in {"cur_run", "run_flow"} for b in at.button)
+
+
+def test_switching_to_edge_only_method_resets_scope_display():
+    at = _run()
+    at.radio(key="cur_scope").set_value("All node pairs").run()
+    at.selectbox(key="cur_name").set_value("Forman-Ricci (directed)").run()
+    assert not at.exception
+    assert at.radio(key="cur_scope").disabled
+    assert at.radio(key="cur_scope").value == "Edges"
+
+
+def test_large_graph_preview_is_optional_and_keeps_the_full_graph():
+    at = _run()
+    at.radio(key="graph_source").set_value("Enter edges").run()
+    edges = "\n".join(f"{i} {i+1}" for i in range(400))
+    at.text_area(key="edge_text").set_value(edges).run()
+    assert not at.exception
+    assert not at.get("bidi_component")
+    signature = at.session_state["graph_signature"]
+    assert len(signature[1]) == 401
+    _by_label(at.toggle, "Show large graph preview").set_value(True).run()
+    assert not at.exception
+    assert at.get("bidi_component")
+    assert signature == at.session_state["graph_signature"]
+
+
+def test_graph_input_messages_do_not_echo_rows_or_temporary_paths():
+    at = _run()
+    at.radio(key="graph_source").set_value("Enter edges").run()
+    at.text_area(key="edge_text").set_value("N private-label\na b\nb a").run()
+    assert at.error
+    assert all("private-label" not in msg.value and ".edgelist" not in msg.value
+               for msg in at.error)
+
+    at.text_area(key="edge_text").set_value("a b private-note\nb a private-note").run()
+    assert not at.error
+    assert any("non-numeric" in msg.value for msg in at.warning)
+    assert all("private-note" not in msg.value for msg in at.warning)
+
+
+def test_unexpected_solver_failure_stays_out_of_the_ui(monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("private-server-detail")
+
+    monkeypatch.setattr(gg.RicciFlowSimulator, "run", fail)
+    at = _run("Ricci flow")
+    at.button(key="run_flow").click().run()
+    assert not at.exception
+    assert at.error
+    assert all("private-server-detail" not in msg.value for msg in at.error)
+    assert not at.code
+
+
+def test_gexf_upload_preserves_direction_and_attributes():
+    import io
+
+    import networkx as nx
+
+    graph = nx.DiGraph()
+    graph.add_edge("a", "b", weight=1.5, distance=2.0)
+    graph.add_edge("b", "a", weight=2.5, distance=3.0)
+    payload = io.BytesIO()
+    nx.write_gexf(graph, payload)
+    at = _run()
+    at.radio(key="graph_source").set_value("Upload file").run()
+    at.get("file_uploader")[0].upload("network.gexf", payload.getvalue(), "application/xml").run()
+    assert not at.error
+    at.button(key="cur_run").click().run()
+    assert not at.exception
+    result = at.session_state["cur_graph"]
+    assert result.is_directed()
+    assert result["a"]["b"]["weight"] == 1.5
+    assert result["b"]["a"]["distance"] == 3.0

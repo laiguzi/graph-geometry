@@ -530,7 +530,6 @@ def test_surgery_uses_the_evolving_attribute():
 
 
 # ── committed-state regressions ──────────────────────────────────────────────
-# See RicciFlow-Computation.md, "Committed-state P0: prerequisite landed".
 
 
 def test_curvature_is_recomputed_after_surgery():

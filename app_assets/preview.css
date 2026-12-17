@@ -1,0 +1,25 @@
+.frame {
+    position: relative; height: 340px; color: #19243b; overflow: hidden;
+    background: radial-gradient(#dfe5f1 .85px, transparent .95px) center / 17px 17px, #fbfcff;
+    font: 14px var(--st-font, system-ui, sans-serif);
+}
+header, footer, .tools { display: flex; align-items: center; gap: 7px; }
+header, footer { position: absolute; left: 18px; right: 18px; pointer-events: none; }
+header { top: 14px; }
+footer { bottom: 12px; color: #64728b; font-size: 12px; }
+.tools { margin-left: auto; pointer-events: auto; }
+strong { font-size: 16px; font-weight: 620; }
+.kind { font-size: 12px; color: #5045c3; background: #edecff; padding: 4px 9px; border-radius: 14px; }
+select, button { background: white; color: #41516c; border: 1px solid #dbe1ec; border-radius: 8px;
+    height: 32px; padding: 0 9px; cursor: pointer; font: inherit; font-size: 13px; }
+button { display: grid; place-items: center; width: 32px; padding: 0; }
+button:hover, select:hover, button[aria-pressed=true] { color: #4f46e5; border-color: #b6b5f2; background: #f2f2ff; }
+svg.graph { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; user-select: none; }
+svg.graph:active { cursor: grabbing; }
+.node:hover circle { stroke: #b0b7ff; }
+.node text { fill: white; font-weight: 600; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+@container (max-width: 450px) {
+    header, footer { left: 9px; right: 9px; }
+    .kind, footer span { display: none; }
+    strong { font-size: 14px; }
+}

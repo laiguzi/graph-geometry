@@ -1,5 +1,5 @@
 """
-Graph Ricci Flow Simulator — Streamlit app.
+Graph Geometry — Streamlit app.
 
 Run with:
     uv run --extra app streamlit run app.py
@@ -8,6 +8,7 @@ Run with:
 import csv
 import io
 import os
+from pathlib import Path
 import random
 import tempfile
 
@@ -32,6 +33,7 @@ from graph_geometry import (
     normalized_flow, unnormalized_flow, additive_flow,
     expression_flow, extract_edge_trajectories, load, viz,
 )
+from graph_geometry.curvature.errors import failure_kind
 from graph_geometry.io import save_edge_trajectories_csv
 from graph_geometry.flow.equations import latex_to_expr
 import importlib.util
@@ -65,17 +67,57 @@ def _expr_to_latex(expr: str) -> str:
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="Graph Geometry",
-    page_icon="📐",
+    page_icon=":material/hub:",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
-st.markdown("""
-<style>
-[data-testid="stMetricValue"] { font-size: 1.1rem; }
-.stTabs [data-baseweb="tab"] { font-size: 0.95rem; }
-</style>
-""", unsafe_allow_html=True)
+ASSETS = Path(__file__).resolve().parent / "app_assets"
+st.html(ASSETS / "workspace.css")
+st.html(ASSETS / "header.html")
+preview = st.components.v2.component(
+    "graph_preview",
+    html=(ASSETS / "preview.html").read_text(encoding="utf-8"),
+    css=(ASSETS / "preview.css").read_text(encoding="utf-8"),
+    js=(ASSETS / "preview.js").read_text(encoding="utf-8"),
+)
+
+
+def graph_label(name):
+    if name.startswith("🔀 "):
+        return name[2:].removesuffix(" (dir.)").removesuffix(" (directed)") + " · Directed"
+    if name.startswith("── "):
+        return name[3:] + " · Undirected"
+    return name
+
+
+@st.cache_data(max_entries=8, show_spinner=False, scope="session")
+def preview_layout(size, edges, directed):
+    graph = nx.DiGraph() if directed else nx.Graph()
+    graph.add_nodes_from(range(size))
+    graph.add_edges_from(edges)
+    pos = nx.spring_layout(graph, seed=42, weight=None)
+    coords = np.array([pos[u] for u in graph])
+    span = np.ptp(coords, axis=0)
+    return (2 * coords - coords.max(axis=0) - coords.min(axis=0)) / np.where(span, span, 1)
+
+
+def preview_data(graph, bridge_example):
+    """Use integer indices for SVG paths, keeping node names as plain text."""
+    index = {u: i for i, u in enumerate(graph)}
+    if bridge_example:
+        # Keep the bridge horizontal and both complete subgraphs readable.
+        xy = [(-1, 0), (-.66, -1), (-.66, 1), (-.32, 0),
+              (.32, 0), (.66, -1), (.66, 1), (1, 0)]
+    else:
+        edges = [(index[u], index[v]) for u, v in graph.edges()]
+        xy = preview_layout(len(index), edges, graph.is_directed())
+    directed = graph.is_directed()
+    return {
+        "directed": directed,
+        "nodes": [[str(u), float(x), float(y)] for u, (x, y) in zip(graph, xy)],
+        "edges": [[index[u], index[v], str(d["weight"]), str(d["distance"]),
+                   directed and graph.has_edge(v, u)] for u, v, d in graph.edges(data=True)],
+    }
 
 
 # ── Built-in graph library ────────────────────────────────────────────────────
@@ -136,16 +178,37 @@ BUILTIN_GRAPHS = {
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 _EDGE_COLUMNS = ("weight", "distance")
+EDGE_INPUT_ERROR = (
+    "Check the edge list. Each row needs two node IDs and optional numeric weights "
+    "and distances. Node rows must follow `N node value`."
+)
+
+# Loader and solver exceptions can include server paths or entire input rows.
+_FAILURE_MESSAGES = {
+    "invalid_input": "Check the graph's node values, edge weights and distances.",
+    "inapplicable": "Check graph direction, connectivity and self-loops for this definition.",
+    "configuration": "Check the selected method, its parameters and the flow equation.",
+    "numerical_failure": "The solver failed. Check edge scales and solver settings.",
+    "contract_failure": "The curvature method returned an invalid result.",
+    "internal_failure": "The calculation failed. Check the graph and calculation settings.",
+}
+
+
+def computation_error(exc):
+    return _FAILURE_MESSAGES[failure_kind(exc)]
+
+
+def display_summary(comparison):
+    """Keep raw failures in the Python result, outside the browser table."""
+    rows = comparison.summary()
+    for row in rows:
+        if row["failure_kind"]:
+            row["error"] = _FAILURE_MESSAGES[row["failure_kind"]]
+    return rows
 
 
 def _detect_delimiter(text: str):
-    """``"\t"`` for a tab-separated block, else ``None`` (any whitespace).
-
-    Whitespace splitting cannot represent a node id containing a space. A real
-    file hit this: an E. coli regulatory network whose target ``Phantom Gene``
-    became two tokens, so the third one was handed to the loader as a weight and
-    failed with ``could not convert 'Gene' to float``.
-    """
+    """Prefer tabs to preserve spaces inside node IDs."""
     for line in text.splitlines():
         stripped = line.strip()
         if stripped and not stripped.startswith("#") and "\t" in line:
@@ -240,13 +303,8 @@ def graph_from_edge_text(text: str, directed: bool, node_attr: str = "weight"):
 
     notes = []
     if n_data >= 1 and not _numeric_extra_columns(text, delimiter):
-        examples = [
-            line for line in rows if len(_fields(line, delimiter)) > 2
-        ][:1]
         notes.append(
-            f"Ignored {sum(1 for line in rows if len(_fields(line, delimiter)) > 2)} "
-            f"non-numeric extra column(s) — treated the file as a plain edge list. "
-            f"First such row: {examples[0]!r}" if examples else "Ignored extra columns."
+            "Found non-numeric annotations. Ignored columns after the two node IDs."
         )
         text = _drop_extra_columns(text, delimiter)
         n_data = 0
@@ -261,16 +319,13 @@ def graph_from_edge_text(text: str, directed: bool, node_attr: str = "weight"):
         )
         payload = _pad_edge_lines(text, n_data, delimiter)
 
-    with tempfile.NamedTemporaryFile("w", suffix=".edgelist", delete=False) as tmp:
-        tmp.write(payload)
-        tmp_path = tmp.name
-    try:
+    with tempfile.TemporaryDirectory() as directory:
+        edge_path = Path(directory) / "graph.edgelist"
+        edge_path.write_text(payload, encoding="utf-8")
         G = load.from_edgelist(
-            tmp_path, directed=directed, node_attr=node_attr,
+            str(edge_path), directed=directed, node_attr=node_attr,
             delimiter=delimiter, **kwargs
         )
-    finally:
-        os.unlink(tmp_path)
     if notes:
         G.graph["load_warnings"] = notes
     return G
@@ -345,22 +400,9 @@ def graph_signature(G):
 TRAJECTORY_EDGE_LIMIT = 60
 
 
-# ── Curvature controls: the UI is generated from registry metadata ────────────
-#
-# No curvature method is named below. Selectors list ``list_curvatures()``
-# grouped by tier, and each definition's controls, defaults and ranges come from
-# its ParameterSpec schema -- the same schema the evaluator validates against --
-# so a registered plugin appears here with its own controls without any change
-# to this file. Compute signatures are never inspected.
-
 _CPU_COUNT = os.cpu_count() or 1
 
-#: Loading a plugin executes a .py file named in the interface. That is a local
-#: convenience, but on a publicly reachable deployment the person typing the
-#: path does not own the host, so it is opt-in and defaults to off: an
-#: unconfigured deployment is safe. Enable it for a local run with
-#:
-#:     GG_ALLOW_PLUGINS=1 uv run --extra app streamlit run app.py
+# Trusted local sessions only. Plugins run Python in the server process.
 ALLOW_PLUGINS = os.environ.get("GG_ALLOW_PLUGINS") == "1"
 
 _TIERS = ("core", "specialized", "experimental")
@@ -462,7 +504,6 @@ def _parameter_widget(p, key: str):
             kwargs["max_value"] = int(p.maximum if p.maximum_inclusive else p.maximum - 1)
         return int(st.number_input(label, value=int(p.default), step=1, key=key,
                                    help=help_text, **kwargs))
-    # float
     lo, hi = p.minimum, p.maximum
     if lo is not None and hi is not None and p.minimum_inclusive and p.maximum_inclusive:
         return float(st.slider(label, float(lo), float(hi), float(p.default),
@@ -531,14 +572,19 @@ for key, val in _defaults.items():
         st.session_state[key] = val
 
 
-# ── Sidebar ───────────────────────────────────────────────────────────────────
-with st.sidebar:
-    st.title("📐 Ricci Flow")
-    st.caption("Pluggable Ricci curvature and Ricci flow on undirected / directed graphs")
-    st.divider()
-
-    # ── 1. Graph ──────────────────────────────────────────────────────────────
-    st.subheader("1 · Graph")
+# Graph input is shared by all four analyses.
+inputs, canvas = st.columns([1, 2])
+with inputs, st.container(key="input_panel"):
+    st.html("""
+        <div class="gg-title">
+          <svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor"
+               stroke-width="2" fill="none" aria-hidden="true">
+            <path d="M10 7 6 16M14 7 18 16M8 19H16"/>
+            <circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/>
+            <circle cx="19" cy="19" r="3"/>
+          </svg>Graph input
+        </div>
+    """)
     source = st.radio("Source", ["Built-in", "Enter edges", "Upload file"],
                       key="graph_source",
                       horizontal=True, label_visibility="collapsed")
@@ -547,10 +593,11 @@ with st.sidebar:
     input_error = None
 
     if source == "Built-in":
-        name = st.selectbox("Graph", list(BUILTIN_GRAPHS.keys()),
-                            label_visibility="collapsed")
-        builder, desc = BUILTIN_GRAPHS[name]
-        st.caption(desc)
+        name = st.selectbox("Graph", list(BUILTIN_GRAPHS),
+                            index=list(BUILTIN_GRAPHS).index("🔀 Two K₄ + bridge (dir.)"),
+                            format_func=graph_label,
+                            help="Try two cliques joined by a bridge to study graph surgery.")
+        builder, _ = BUILTIN_GRAPHS[name]
         G_input = prepare_G(builder())
 
     elif source == "Enter edges":
@@ -579,76 +626,81 @@ with st.sidebar:
             )
             for note in G_input.graph.get("load_warnings", []):
                 st.warning(note)
-        except Exception as ex:
-            input_error = str(ex)
+        except Exception:
+            input_error = EDGE_INPUT_ERROR
 
     else:  # Upload
-        st.caption("Supported: `.edgelist` · `.gexf`")
+        st.caption("Supported files include `.edgelist`, `.txt` and `.gexf`.")
         uploaded = st.file_uploader("File", type=["edgelist", "gexf", "txt"],
                                     label_visibility="collapsed")
-        upload_directed = st.checkbox("Directed", value=True, key="upload_directed")
+        if not uploaded or not uploaded.name.lower().endswith(".gexf"):
+            upload_directed = st.checkbox("Directed", value=True, key="upload_directed")
         if uploaded:
             suffix = os.path.splitext(uploaded.name)[1].lower()
             try:
                 if suffix == ".gexf":
-                    tmp_path = None
-                    try:
-                        with tempfile.NamedTemporaryFile(
-                            suffix=suffix, delete=False
-                        ) as tmp:
-                            tmp.write(uploaded.getvalue())
-                            tmp_path = tmp.name
-                        G_input = load.from_gexf(tmp_path)
-                    finally:
-                        if tmp_path and os.path.exists(tmp_path):
-                            os.unlink(tmp_path)
+                    G_input = nx.read_gexf(io.BytesIO(uploaded.getvalue()))
                 else:
                     text = uploaded.getvalue().decode("utf-8-sig")
                     G_input = graph_from_edge_text(text, upload_directed)
                 G_input = prepare_G(G_input)
                 for note in G_input.graph.get("load_warnings", []):
                     st.warning(note)
-            except Exception as ex:
-                input_error = f"Could not load file: {ex}"
-        else:
-            input_error = "No file uploaded."
+            except UnicodeDecodeError:
+                input_error = "Save the edge list as UTF-8 and upload it again."
+            except Exception:
+                input_error = ("Could not read the GEXF graph. Check its XML and attributes."
+                               if suffix == ".gexf" else EDGE_INPUT_ERROR)
 
-    # Graph status badge
     if input_error:
         st.error(input_error)
     elif G_input is not None:
-        info, warn = graph_connectivity_info(G_input)
-        st.info(info)
+        st.html(f"""
+          <div class="gg-stats">
+            <div>Nodes<b>{G_input.number_of_nodes():,}</b></div>
+            <div>Edges<b>{G_input.number_of_edges():,}</b></div>
+            <div>Density<b>{nx.density(G_input):.3f}</b></div>
+          </div>""")
+        _, warn = graph_connectivity_info(G_input)
         if warn:
             st.warning(warn)
+        else:
+            status = "Strongly connected" if G_input.is_directed() else "Connected"
+            st.html(f'<span class="gg-status">{status}</span>')
 
-    st.divider()
+with canvas, st.container(key="preview_panel"):
+    if G_input is None:
+        st.info("Check your graph input." if input_error else "Upload a graph to preview it here.")
+    elif not G_input.number_of_edges():
+        st.info("Add at least one edge to begin.")
+    else:
+        large = G_input.number_of_nodes() > 400 or G_input.number_of_edges() > 1500
+        if large:
+            st.info("Analyses use the full graph. Drawing this many nodes or edges may be slow.")
+        if not large or st.toggle("Show large graph preview"):
+            bridge = source == "Built-in" and "Two K₄" in name
+            preview(data=preview_data(G_input, bridge), key="input_graph")
 
-    # ── 2. Parameters ─────────────────────────────────────────────────────────
-    st.subheader("2 · Parameters")
+# Only the active tab creates widgets. Keep the tab selection across reruns.
+if "analysis_tab" in st.session_state:
+    st.session_state.analysis_tab = st.session_state.analysis_tab
 
-    c1, c2 = st.columns(2)
-    with c1:
-        iterations = st.number_input("Iterations", 1, 2000, 50, step=5)
-    with c2:
-        step = st.number_input("Step", 0.001, 1.0, 0.05,
-                               step=0.005, format="%.3f")
-
-    delta = st.number_input("Convergence δ", 1e-10, 1.0, 1e-5,
-                             format="%.2e",
-                             help="Stop early when RC(max)−RC(min) < δ")
-
-    flow_proc = st.number_input(
-        "Processes", 1, max(1, _CPU_COUNT), 1, key="flow_proc",
-        help=f"Parallel workers for each curvature solve ({_CPU_COUNT} cores here).",
+with st.container(key="analysis"):
+    tabs = st.tabs(
+        ["Curvature", "Compare curvatures", "Ricci flow", "Compare flows"],
+        key="analysis_tab", on_change="rerun",
     )
+    curvature_tab, methods_tab, flow_tab, equations_tab = tabs
+    # A bare import has no Streamlit session to select a tab.
+    active_tab = next((tab for tab in tabs if tab.open), curvature_tab)
+    is_flow = flow_tab.open or equations_tab.open
 
-    is_directed_input = G_input is not None and G_input.is_directed()
-    input_kind = None if G_input is None else ("directed" if is_directed_input else "undirected")
+is_directed_input = G_input is not None and G_input.is_directed()
+input_kind = None if G_input is None else ("directed" if is_directed_input else "undirected")
 
-    # ── Curvature: the selector IS the registry ──────────────────────────────
+with st.container():
     if ALLOW_PLUGINS:
-        with st.expander("➕ Load a curvature plugin", expanded=False):
+        with st.expander("Load a curvature plugin", icon=":material/extension:"):
             st.caption(
                 "Path to a `.py` file that calls `@gg.register_curvature`. It is "
                 "executed, so only point this at files you trust. "
@@ -660,203 +712,13 @@ with st.sidebar:
                 try:
                     load_plugin(plugin_path)
                     st.success(f"Registered: {', '.join(curvature_names())}")
-                except Exception as ex:  # noqa: BLE001 - surface any load error
-                    st.error(f"Could not load plugin: {ex}")
+                except Exception:
+                    st.error("Could not load plugin. Check the file path and registration.")
     else:
-        st.caption(
-            "Loading a curvature plugin executes a file on the host, so it is "
-            "disabled here. Run the app locally with `GG_ALLOW_PLUGINS=1` to "
-            "register your own definitions; `examples/plugin_balanced_forman.py` "
-            "shows the interface."
-        )
+        with st.expander("Custom curvature plugins", icon=":material/extension:"):
+            st.caption("Local use only. Set `GG_ALLOW_PLUGINS=1` to load trusted Python "
+                       "files such as `examples/plugin_balanced_forman.py`.")
 
-    specs = curvature_specs()
-    spec = st.selectbox(
-        "Curvature", specs, format_func=spec_label,
-        help=("Every registered definition, grouped Core → Specialized → "
-              "Experimental, including plugins you load above."),
-    )
-    st.caption(describe_spec(spec))
-    curvature_method = spec.name
-    flow_not_applicable = applicability(spec, input_kind)
-    if flow_not_applicable:
-        st.warning(flow_not_applicable)
-    curvature_params = curvature_param_widgets(spec, input_kind)
-    kernel_str = curvature_params.get("kernel", "auto")
-
-    st.divider()
-
-    # ── 2b. Flow mode: what evolves, and is the metric coupled to it? ───────
-    flow_mode = st.selectbox(
-        "Flow mode",
-        [
-            "Evolve weight, distance fixed",
-            "Evolve distance, weight fixed",
-            "Coupled: use weight as distance",
-        ],
-        help=("How the metric relates to the evolving quantity:\n"
-              "• Evolve weight, distance fixed — weights evolve, the metric "
-              "(distance) stays fixed (Bai-Li-Liu-Lai; the default).\n"
-              "• Evolve distance, weight fixed — the metric evolves, weights "
-              "fixed (classic metric flow; prefer a multiplicative equation).\n"
-              "• Coupled — a single quantity is both the weight and the "
-              "distance, so evolving it moves the transition kernel AND the "
-              "metric together."),
-    )
-    # (weight_attr, distance_attr, evolve) for each mode
-    _MODES = {
-        "Evolve weight, distance fixed":  ("weight", "distance", "weight"),
-        "Evolve distance, weight fixed":  ("weight", "distance", "distance"),
-        "Coupled: use weight as distance": ("weight", "weight",   "weight"),
-    }
-    weight_attr, distance_attr, evolve = _MODES[flow_mode]
-    ui_semantics = GraphSemantics(weight_attr=weight_attr, distance_attr=distance_attr)
-    _q = "d" if evolve == "distance" else "w"
-
-    # ── 2c. Flow equation ──────────────────────────────────────────────────
-    flow_label = st.selectbox(
-        "Flow equation",
-        ["Normalized  (default)", "Unnormalized", "Additive", "Custom (expression)"],
-        help=("Normalized: Δ = −s·(κ−κ̄)·q  (volume-preserving)\n"
-              "Unnormalized: Δ = −s·κ·q\n"
-              "Additive: Δ = −s·(κ−κ̄)\n"
-              "Custom: type your own expression (q = the evolving quantity)."),
-    )
-    _flow_map = {
-        "Normalized  (default)": normalized_flow,
-        "Unnormalized": unnormalized_flow,
-        "Additive": additive_flow,
-    }
-    if flow_label == "Custom (expression)":
-        st.caption(
-            f"Δ({_q}) = f(κ, {_q}, η, κ̄).  Variables: `kappa`/`K`, "
-            f"`{_q}` (or `w`/`d`/`q`), `step`/`eta`, `kbar`/`K_avg`.  "
-            "Functions: exp, log, sqrt, abs, min, max, tanh, sign.  "
-            "LaTeX like `-\\eta(\\kappa-\\bar\\kappa)w` is accepted."
-        )
-        expr = st.text_input(
-            "Flow expression",
-            value=f"-eta*(kappa - kbar)*{_q}",
-            help="Python-style math or pasted LaTeX.",
-        )
-        try:
-            flow_eq = expression_flow(expr)
-            flow_eq(0.1, 1.0, 0.05, 0.0)  # validate by test-evaluating
-            st.latex(r"\Delta " + f"{_q} = " + _expr_to_latex(latex_to_expr(expr)))
-        except Exception as e:  # noqa: BLE001 - surface any parse/eval error to the UI
-            st.error(f"Invalid flow expression: {e}")
-            st.stop()
-    else:
-        flow_eq = _flow_map[flow_label]()
-
-    # ── Mathematical definition expander ──
-    # Display-only. Known methods get their formula; anything else (including a
-    # freshly loaded plugin) falls back to the description it registered with.
-    _CURVATURE_LATEX = {
-        "lin_lu_yau": r"\kappa(x,y) = \lim_{\alpha\to 1} "
-                      r"\frac{\kappa_\alpha(x,y)}{1-\alpha} "
-                      r"= \inf_{f \in \mathcal{F}_{xy}} \nabla_{xy} Lf",
-        "ollivier": r"\kappa_\alpha(x,y) = 1 - "
-                    r"\frac{W_1(\mu_x^\alpha,\, \mu_y^\alpha)}{d(x,y)}",
-        "eidi_jost": r"\kappa(x,y) = 1 - "
-                     r"\frac{W_1\big(\mu_{x}^{\mathrm{in}},\,"
-                     r"\mu_{y}^{\mathrm{out}}\big)}{d(x,y)}",
-        "forman_node_weighted": r"\kappa(e) = m_x + m_y - \sum_{z \in \{x,y\}}"
-                                r"\sum_{e' \in \delta(z)\setminus e} m_z \sqrt{w_e / w_{e'}}",
-        "augmented_forman_node_weighted": r"\kappa(e) = m_x + m_y - \sum_{z \in \{x,y\}}"
-                                          r"\sum_{e' \in \delta(z)\setminus(e \cup R_z(e))}"
-                                          r" m_z \sqrt{w_e / w_{e'}}"
-                                          r" + \sum_{f \ni e} \frac{w_e^2}{\phi}",
-        "forman_directed": r"\kappa(x,y) = m_x + m_y - \sum_{e' \in \delta^-(x)} m_x"
-                           r"\sqrt{w_e / w_{e'}} - \sum_{e' \in \delta^+(y)} m_y"
-                           r"\sqrt{w_e / w_{e'}}",
-        "augmented_forman_directed": r"\kappa(x,y) = m_x + m_y"
-                                     r" - \sum_{e' \in \delta^-(x)\setminus R(e)} m_x"
-                                     r"\sqrt{w_e / w_{e'}}"
-                                     r" - \sum_{e' \in \delta^+(y)\setminus R(e)} m_y"
-                                     r"\sqrt{w_e / w_{e'}}"
-                                     r" + \sum_{t \in \mathcal{F}^{\to}(e)} \frac{w_e^2}{\phi}",
-    }
-    if G_input is not None and input_error is None:
-        with st.expander("Mathematical definition", expanded=False):
-            if "kernel" in curvature_params or curvature_method in _CURVATURE_LATEX:
-                if is_directed_input:
-                    st.markdown("**Directed graph** — curvature is asymmetric: "
-                                "κ(x→y) ≠ κ(y→x)")
-                    if kernel_str == "out":
-                        st.latex(r"P(x,z) = \frac{w_{xz}}{\sum_{u:\, x\to u} w_{xu}}"
-                                 r", \quad z \in N^{\mathrm{out}}(x)")
-                    elif kernel_str == "in":
-                        st.latex(r"P'(x,z) = \frac{w_{zx}}{\sum_{u:\, u\to x} w_{ux}}"
-                                 r", \quad z \in N^{\mathrm{in}}(x)")
-                    elif "kernel" in curvature_params:
-                        st.latex(r"\mathcal{P}(x,z) = \beta(x)\, P(x,z) "
-                                 r"+ (1-\beta(x))\, P'(x,z)")
-                else:
-                    st.markdown("**Undirected graph** — curvature is symmetric: "
-                                "κ(x,y) = κ(y,x)")
-                    st.latex(r"P(x,z) = \frac{w_{xz}}{\sum_{u \sim x} w_{xu}}")
-
-            if curvature_method in _CURVATURE_LATEX:
-                st.latex(_CURVATURE_LATEX[curvature_method])
-            else:
-                st.markdown(f"**{spec.label}** — {spec.description or 'no description'}")
-
-            if flow_mode == "Evolve weight, distance fixed":
-                st.markdown("**Weight** $w$ evolves; **distance** $d$ is fixed.")
-            elif flow_mode == "Evolve distance, weight fixed":
-                st.markdown("**Distance** $d$ evolves; **weight** $w$ is fixed.")
-            else:
-                st.markdown("One coupled attribute acts as both $w$ and $d$.")
-
-            # Written in the evolving quantity: w, or d when distance evolves.
-            q_next, q_now = f"{_q}_e^{{t+1}}", f"{_q}_e^t"
-            if flow_label.startswith("Normalized"):
-                st.latex(rf"{q_next} = {q_now} - s \cdot {q_now} "
-                         r"\cdot (\kappa_e^t - \bar{\kappa}^t)")
-            elif flow_label == "Unnormalized":
-                st.latex(rf"{q_next} = {q_now} - s \cdot \kappa_e^t \cdot {q_now}")
-            elif flow_label == "Additive":
-                st.latex(rf"{q_next} = {q_now} - s "
-                         r"\cdot (\kappa_e^t - \bar{\kappa}^t)")
-            else:
-                st.latex(rf"{q_next} = {q_now} + \Delta {_q}, \quad \Delta {_q} = "
-                         + _expr_to_latex(latex_to_expr(expr)))
-
-    st.divider()
-
-    # ── 3. Surgery ────────────────────────────────────────────────────────────
-    st.subheader("3 · Surgery  *(optional)*")
-    surgery_name = st.selectbox(
-        "Type", ["no_surgery", "surgery", "surgery_n"],
-        help=("surgery: remove top *fraction* of edges by weight.\n"
-              "surgery_n: remove top *N* edges by weight."),
-        label_visibility="collapsed",
-    )
-
-    surgery_portion  = 0.02
-    surgery_interval = 10
-    if surgery_name == "surgery":
-        surgery_portion  = st.slider("Cut fraction", 0.001, 0.5, 0.02, format="%.3f")
-        surgery_interval = st.slider("Every N iterations", 1, 50, 10)
-    elif surgery_name == "surgery_n":
-        max_cut = G_input.number_of_edges() if G_input is not None else 200
-        max_cut = max(1, min(max_cut, 200))
-        surgery_portion  = int(st.number_input(
-            "Cut N edges", 1, max_cut, 1, step=1,
-            help=f"Capped at the graph's edge count ({max_cut})."))
-        surgery_interval = st.slider("Every N iterations", 1, 50, 10)
-
-    st.divider()
-
-    can_run = (G_input is not None) and (input_error is None) and not flow_not_applicable
-    run_btn = st.button("▶  Run Simulation", type="primary", key="run_flow",
-                        width="stretch", disabled=not can_run)
-
-
-# Bind cached/displayed results to the graph and full simulation configuration.
-# Streamlit reruns after every widget change; a signature mismatch means the old
-# object no longer describes the controls currently visible on screen.
 current_graph_signature = graph_signature(G_input) if input_error is None else None
 if st.session_state.graph_signature != current_graph_signature:
     st.session_state.graph_signature = current_graph_signature
@@ -868,289 +730,44 @@ if st.session_state.graph_signature != current_graph_signature:
     st.session_state.cmp_signature = None
     st.session_state.fcmp = None
     st.session_state.fcmp_signature = None
-    # a computed curvature describes the graph it was computed on
     st.session_state.cur_values = None
     st.session_state.cur_graph = None
     st.session_state.cur_scope_done = None
     st.session_state.cur_resolved = None
     st.session_state.cur_signature = None
 
-# The comparison preselects the core definitions applicable to the graph kind.
-# A selection made for a digraph means nothing on an undirected graph, so a
-# change of kind drops it and the defaults are recomputed for the new kind.
+# A change of graph kind changes the default comparison methods.
 if st.session_state.cmp_kind != input_kind:
     st.session_state.cmp_kind = input_kind
     st.session_state.pop("cmp_methods", None)
 
-flow_expression =expr if flow_label == "Custom (expression)" else flow_label
-current_sim_signature = (
-    current_graph_signature,
-    curvature_method,
-    _freeze(curvature_params),
-    int(flow_proc),
-    flow_mode,
-    flow_expression,
-    int(iterations),
-    float(step),
-    float(delta),
-    surgery_name,
-    _freeze(surgery_portion),
-    int(surgery_interval),
-)
-if (
-    st.session_state.sim is not None
-    and st.session_state.sim_signature != current_sim_signature
-):
-    st.session_state.sim = None
-    st.session_state.pos = None
-    st.session_state.done = False
-    st.session_state.sim_signature = None
+if G_input is None or not G_input.number_of_edges():
+    active_tab.caption("A graph with at least one edge is required for this analysis.")
+    st.stop()
 
+# Streamlit discards widgets that are absent on a rerun. Preserve the inputs
+# belonging to other tabs, without retaining any button clicks.
+inactive = set()
+if not curvature_tab.open:
+    inactive.add("cur_scope")
+if not methods_tab.open:
+    inactive.add("cmp_methods")
+else:
+    inactive.add("cur_name")
+    inactive.update(k for k in st.session_state if k.startswith("curv_"))
+if not is_flow:
+    inactive.update(("flow_mode", "iterations", "step", "delta", "surgery_type",
+                     "cut_fraction", "cut_count", "surgery_interval"))
+else:
+    inactive.add("use_weight_metric")
+if not flow_tab.open:
+    inactive.update(("flow_label", "flow_expr"))
+if not equations_tab.open:
+    inactive.update(("fcmp_equations", "fcmp_expression"))
+for key in inactive:
+    if key in st.session_state:
+        st.session_state[key] = st.session_state[key]
 
-# ── Main area ─────────────────────────────────────────────────────────────────
-st.title("Graph Ricci Flow Simulator")
-
-# ── Compute curvature (independent of the flow) ───────────────────────────────
-if G_input is not None and input_error is None:
-    with st.expander("📐  Compute curvature on this graph", expanded=False):
-        st.caption(
-            "Curvature on its own, without running a flow. Optimal-transport "
-            "definitions need only two measures and the metric between their "
-            "supports, so they are defined on **any pair of nodes**, not just on "
-            "edges; the combinatorial definitions are built from an edge's own "
-            "incidence structure and exist only on edges."
-        )
-        c_a, c_b = st.columns([2, 1])
-        with c_a:
-            cur_name = st.selectbox(
-                "Definition",
-                curvature_names(),
-                format_func=name_label,
-                key="cur_name",
-            )
-        cur_spec = get_curvature_spec(cur_name)
-        pair_capable = "pairs" in cur_spec.capabilities.scopes
-        with c_b:
-            scope = st.radio(
-                "Compute on",
-                ["Edges", "All node pairs"],
-                key="cur_scope",
-                help=(
-                    "This definition supplies a validated pair construction."
-                    if pair_capable else
-                    f"{spec_label(cur_spec)} is defined on edges only."
-                ),
-                disabled=not pair_capable,
-            )
-        if not pair_capable:
-            scope = "Edges"
-        st.caption(describe_spec(cur_spec))
-        cur_not_applicable = applicability(cur_spec, input_kind)
-        if cur_not_applicable:
-            st.warning(cur_not_applicable)
-        cur_params = curvature_param_widgets(
-            cur_spec, input_kind, key_prefix="curv"
-        )
-        cur_proc = st.number_input(
-            "Processes", 1, max(1, _CPU_COUNT), 1, key="cur_proc",
-            help=(
-                f"Parallel worker processes for the transport solves "
-                f"(this machine reports {_CPU_COUNT} cores). Speed-up is "
-                "sub-linear: each worker is sent the graph and the all-pairs "
-                "distances, and small jobs are dominated by that transfer."
-            ),
-        )
-
-        n_nodes = G_input.number_of_nodes()
-        n_pairs = n_nodes * (n_nodes - 1) // (1 if G_input.is_directed() else 2)
-        if scope == "All node pairs":
-            st.caption(
-                f"{n_pairs:,} pairs versus {G_input.number_of_edges():,} edges — "
-                "each pair is a separate transport problem, so this is the "
-                "expensive option."
-            )
-        current_cur_signature = (
-            current_graph_signature,
-            cur_name,
-            scope,
-            _freeze(cur_params),
-            int(cur_proc),
-            weight_attr,
-            distance_attr,
-        )
-        if (
-            st.session_state.cur_values is not None
-            and st.session_state.cur_signature != current_cur_signature
-        ):
-            # the displayed values describe other controls than those on screen
-            st.session_state.cur_values = None
-            st.session_state.cur_graph = None
-            st.session_state.cur_scope_done = None
-            st.session_state.cur_resolved = None
-            st.session_state.cur_signature = None
-        if st.button("Compute curvature", key="cur_run",
-                     disabled=bool(cur_not_applicable)):
-            request = CurvatureRequest(cur_name, cur_params)
-            try:
-                with st.spinner(f"Computing {scope.lower()}…"):
-                    if scope == "Edges":
-                        H = G_input.copy()
-                        result = compute_curvature(
-                            H, request, semantics=ui_semantics,
-                            proc=int(cur_proc), annotate=True,
-                        )
-                        st.session_state.cur_graph = H
-                    else:
-                        n_all = list(G_input.nodes())
-                        pairs = (
-                            [(x, y) for x in n_all for y in n_all if x != y]
-                            if G_input.is_directed() else
-                            [(n_all[i], n_all[j]) for i in range(len(n_all))
-                             for j in range(i + 1, len(n_all))]
-                        )
-                        result = compute_pair_curvature(
-                            G_input, request, pairs, semantics=ui_semantics,
-                            proc=int(cur_proc),
-                        )
-                        st.session_state.cur_graph = None
-                st.session_state.cur_values = dict(result.values)
-                st.session_state.cur_resolved = result.resolved.to_dict()
-                st.session_state.cur_scope_done = scope
-                st.session_state.cur_signature = current_cur_signature
-            except Exception as ex:  # noqa: BLE001 - surface it in the UI
-                st.session_state.cur_values = None
-                st.session_state.cur_resolved = None
-                st.session_state.cur_signature = None
-                st.error(f"{type(ex).__name__}: {ex}")
-
-        values = st.session_state.get("cur_values")
-        if values:
-            done_scope = st.session_state.get("cur_scope_done", "Edges")
-            vals = list(values.values())
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("count", f"{len(vals):,}")
-            m2.metric("min", f"{min(vals):.4f}")
-            m3.metric("max", f"{max(vals):.4f}")
-            m4.metric("mean", f"{sum(vals) / len(vals):.4f}")
-
-            left, right = st.columns(2)
-            with left:
-                cur_graph = st.session_state.get("cur_graph")
-                if done_scope == "Edges" and cur_graph is not None:
-                    fig, ax = plt.subplots(figsize=(5.2, 4.4))
-                    viz.plot_graph(cur_graph, pos=nx.spring_layout(cur_graph, seed=42),
-                                   ax=ax, weight_attr=weight_attr, colorbar=True)
-                    fig.tight_layout()
-                    st.pyplot(fig, width="stretch")
-                    plt.close(fig)
-                else:
-                    st.caption(
-                        "No graph drawing for all-pairs: most pairs are not "
-                        "edges, so there is nothing to colour."
-                    )
-            with right:
-                fig, ax = plt.subplots(figsize=(5.2, 4.4))
-                viz.plot_curvature_histogram(vals, ax=ax, color=cur_spec.color or None)
-                ax.set_ylabel("edges" if done_scope == "Edges" else "pairs")
-                fig.tight_layout()
-                st.pyplot(fig, width="stretch")
-                plt.close(fig)
-
-            resolved_record = st.session_state.get("cur_resolved")
-            if resolved_record:
-                st.caption("Resolved configuration (what actually ran)")
-                st.json(resolved_record, expanded=False)
-            rows = [{"source": u, "target": v, "kappa": k}
-                    for (u, v), k in values.items()]
-            rows.sort(key=lambda r: r["kappa"])
-            st.dataframe(rows, width="stretch", hide_index=True, height=240)
-
-            buf = io.StringIO()
-            writer = csv.DictWriter(buf, fieldnames=["source", "target", "kappa"])
-            writer.writeheader()
-            writer.writerows(rows)
-            st.download_button(
-                "⬇  Download curvature CSV", data=buf.getvalue(),
-                file_name=f"curvature_{cur_name}_{done_scope.replace(' ', '_').lower()}.csv",
-                mime="text/csv", key="cur_dl",
-            )
-
-
-# ── Compare curvature definitions (independent of the flow) ───────────────────
-if G_input is not None and input_error is None:
-    with st.expander("⚖️  Compare curvature definitions on this graph",
-                     expanded=False):
-        st.caption(
-            "Each definition runs on its own copy of the same graph, so the "
-            "definition is the only thing that varies. A method that is "
-            "undefined here (for example an OT curvature on a digraph that is "
-            "not strongly connected) is reported as 0 computable with its "
-            "error message; the other methods still run."
-        )
-        all_names = curvature_names()
-        chosen = st.multiselect(
-            "Methods",
-            all_names,
-            default=[spec.name for spec in curvature_specs()
-                     if spec.capabilities.status == "core"
-                     and applicability(spec, input_kind) is None],
-            format_func=name_label,
-            key="cmp_methods",
-            help=("Core definitions applicable to this graph are preselected. "
-                  "Each runs with its schema defaults; an inapplicable choice is "
-                  "recorded with its failure kind rather than aborting the rest."),
-        )
-        cmp_proc = st.number_input(
-            "Processes", 1, max(1, _CPU_COUNT), 1, key="cmp_proc",
-            help="Parallel workers for each definition's transport solves.",
-        )
-        current_cmp_signature = (
-            current_graph_signature,
-            tuple(chosen),
-            int(cmp_proc),
-            weight_attr,
-            distance_attr,
-        )
-        if (
-            st.session_state.cmp is not None
-            and st.session_state.cmp_signature != current_cmp_signature
-        ):
-            st.session_state.cmp = None
-            st.session_state.cmp_signature = None
-        if st.button("Compare", key="cmp_run", disabled=not chosen):
-            with st.spinner(f"Computing {len(chosen)} definitions…"):
-                st.session_state.cmp = compare_curvature(
-                    G_input,
-                    requests=[CurvatureRequest(name, label=name) for name in chosen],
-                    semantics=ui_semantics,
-                    proc=int(cmp_proc),
-                )
-                st.session_state.cmp_signature = current_cmp_signature
-
-        cmp = st.session_state.get("cmp")
-        if cmp is not None:
-            st.markdown("**Applicability and distribution**")
-            st.dataframe(cmp.summary(), width="stretch", hide_index=True)
-
-            agreement = cmp.agreement()
-            if agreement:
-                st.markdown("**Pairwise agreement** (on edges both could compute)")
-                st.dataframe(agreement, width="stretch", hide_index=True)
-
-            if any(run.ok for run in cmp.runs):
-                fig = viz.plot_curvature_comparison(cmp)
-                st.pyplot(fig, width="stretch")
-                plt.close(fig)
-
-                st.download_button(
-                    "⬇  Download comparison CSV",
-                    data=cmp.csv_text(),
-                    file_name="curvature_comparison.csv",
-                    mime="text/csv",
-                    key="cmp_dl",
-                )
-
-# ── Compare flow equations (independent of the main run) ──────────────────────
 FLOW_PRESETS = ("normalized", "unnormalized", "additive")
 
 # A run that stopped abnormally still returns valid committed states: they are
@@ -1180,35 +797,439 @@ ABNORMAL_STOPS = {
     ),
 }
 
-if G_input is not None and input_error is None:
-    with st.expander("🌊  Compare flow equations on this graph", expanded=False):
-        st.caption(
-            "The curvature, flow mode, surgery, iterations and step from the "
-            "sidebar are shared; only the flow equation varies. An equation that "
-            "cannot run is reported with its failure kind."
+with active_tab:
+    if methods_tab.open:
+        method_col, worker_col = st.columns([3, 1])
+    else:
+        method_col, option_col, worker_col = st.columns([1.6, 1.6, .8])
+    processes = worker_col.number_input(
+        "Processes", 1, max(1, _CPU_COUNT), 1, key="processes",
+        help=f"Shared across all four tabs. This machine has {_CPU_COUNT} cores.",
+    )
+
+    can_run = True
+    if methods_tab.open:
+        all_names = curvature_names()
+        chosen = method_col.multiselect(
+            "Methods",
+            all_names,
+            default=[spec.name for spec in curvature_specs()
+                     if spec.capabilities.status == "core"
+                     and applicability(spec, input_kind) is None],
+            format_func=name_label,
+            key="cmp_methods",
+            help=("Core definitions applicable to this graph are preselected. "
+                  "Each runs with its schema defaults; an inapplicable choice is "
+                  "recorded with its failure kind rather than aborting the rest."),
         )
-        chosen_eqs = st.multiselect(
-            "Flow equations", list(FLOW_PRESETS), default=list(FLOW_PRESETS),
-            key="fcmp_equations",
+        st.caption("Each method uses its own default parameters on the input edges.")
+        can_run = bool(chosen)
+    else:
+        curvature_method = method_col.selectbox(
+            "Curvature", curvature_names(), format_func=name_label, key="cur_name",
+            help="Shared by Curvature, Ricci flow and Compare flows.",
         )
-        extra_expr = st.text_input(
-            "Additional expression (optional)", value="", key="fcmp_expression",
-            help="e.g. -eta*tanh(kappa - kbar)*w",
+        spec = get_curvature_spec(curvature_method)
+        if reason := applicability(spec, input_kind):
+            st.warning(reason)
+            can_run = False
+
+    if curvature_tab.open:
+        pair_capable = "pairs" in spec.capabilities.scopes
+        if not pair_capable:
+            st.session_state["cur_scope"] = "Edges"
+        with option_col:
+            scope = st.radio(
+                "Compute on", ["Edges", "All node pairs"], horizontal=True,
+                key="cur_scope",
+                help=(
+                    "This definition supplies a validated pair construction."
+                    if pair_capable else
+                    f"{spec_label(spec)} is defined on edges only."
+                ),
+                disabled=not pair_capable,
+            )
+        n_nodes = G_input.number_of_nodes()
+        n_pairs = n_nodes * (n_nodes - 1) // (1 if G_input.is_directed() else 2)
+        if scope == "All node pairs":
+            st.caption(
+                f"{n_pairs:,} pairs versus {G_input.number_of_edges():,} edges — "
+                "each pair is a separate transport problem, so this is the "
+                "expensive option."
+            )
+
+    if is_flow:
+        flow_mode = option_col.selectbox(
+            "Flow mode",
+            [
+                "Evolve weight, distance fixed",
+                "Evolve distance, weight fixed",
+                "Coupled: use weight as distance",
+            ],
+            key="flow_mode",
+            help=("How the metric relates to the evolving quantity:\n"
+                  "• Evolve weight, distance fixed — weights evolve, the metric "
+                  "(distance) stays fixed (Bai-Li-Liu-Lai; the default).\n"
+                  "• Evolve distance, weight fixed — the metric evolves, weights "
+                  "fixed (classic metric flow; prefer a multiplicative equation).\n"
+                  "• Coupled — a single quantity is both the weight and the "
+                  "distance, so evolving it moves the transition kernel AND the "
+                  "metric together."),
         )
-        fcmp_proc = st.number_input(
-            "Processes", 1, max(1, _CPU_COUNT), 1, key="fcmp_proc",
-            help="Parallel workers for each curvature solve.",
+        # (weight_attr, distance_attr, evolve) for each mode
+        _MODES = {
+            "Evolve weight, distance fixed":  ("weight", "distance", "weight"),
+            "Evolve distance, weight fixed":  ("weight", "distance", "distance"),
+            "Coupled: use weight as distance": ("weight", "weight",   "weight"),
+        }
+        weight_attr, distance_attr, evolve = _MODES[flow_mode]
+        _q = "d" if evolve == "distance" else "w"
+
+    else:
+        use_weight = st.checkbox(
+            "Use weight as distance", key="use_weight_metric",
+            help="Applies to both curvature tabs. Flows use their own Flow mode.",
         )
-        equations = {name: name for name in chosen_eqs}
-        if extra_expr.strip():
-            equations[extra_expr.strip()] = extra_expr.strip()
+        weight_attr, distance_attr = "weight", "weight" if use_weight else "distance"
+    ui_semantics = GraphSemantics(weight_attr=weight_attr, distance_attr=distance_attr)
+
+    if not methods_tab.open:
+        with st.expander("Curvature parameters", icon=":material/tune:"):
+            st.caption("Shared by Curvature, Ricci flow and Compare flows.")
+            curvature_params = curvature_param_widgets(spec, input_kind, key_prefix="curv")
+            if not curvature_params:
+                st.caption("This definition has no adjustable parameters for this graph.")
+        kernel_str = curvature_params.get("kernel", "auto")
+        request = CurvatureRequest(curvature_method, curvature_params)
+
+    if is_flow:
+        equation_col, step_count, step_size = st.columns([2, 1, 1])
+        iterations = step_count.number_input("Iterations", 1, 2000, 50, step=5, key="iterations")
+        step = step_size.number_input("Step", 0.001, 1.0, 0.05, step=0.005,
+                                      format="%.3f", key="step")
+        if flow_tab.open:
+            flow_label = equation_col.selectbox(
+                "Flow equation",
+                ["Normalized  (default)", "Unnormalized", "Additive", "Custom (expression)"],
+                key="flow_label",
+                help=("Normalized: Δ = −s·(κ−κ̄)·q  (volume-preserving)\n"
+                      "Unnormalized: Δ = −s·κ·q\n"
+                      "Additive: Δ = −s·(κ−κ̄)\n"
+                      "Custom: type your own expression (q = the evolving quantity)."),
+            )
+            _flow_map = {
+                "Normalized  (default)": normalized_flow,
+                "Unnormalized": unnormalized_flow,
+                "Additive": additive_flow,
+            }
+            flow_eq = None
+            if flow_label == "Custom (expression)":
+                st.caption(
+                    f"Δ({_q}) = f(κ, {_q}, η, κ̄).  Variables: `kappa`/`K`, "
+                    f"`{_q}` (or `w`/`d`/`q`), `step`/`eta`, `kbar`/`K_avg`.  "
+                    "Functions: exp, log, sqrt, abs, min, max, tanh, sign.  "
+                    "LaTeX like `-\\eta(\\kappa-\\bar\\kappa)w` is accepted."
+                )
+                expr = st.text_input(
+                    "Flow expression", key="flow_expr",
+                    value=f"-eta*(kappa - kbar)*{_q}",
+                    help="Python-style math or pasted LaTeX.",
+                )
+                try:
+                    flow_eq = expression_flow(expr)
+                    flow_eq(0.1, 1.0, 0.05, 0.0)  # validate by test-evaluating
+                    st.latex(r"\Delta " + f"{_q} = " + _expr_to_latex(latex_to_expr(expr)))
+                except Exception:
+                    st.error("Invalid flow expression. Check the syntax, variables and function domains.")
+                    flow_eq = None
+            else:
+                flow_eq = _flow_map[flow_label]()
+
+            can_run = can_run and flow_eq is not None
+        else:
+            chosen_eqs = equation_col.multiselect(
+                "Flow equations", list(FLOW_PRESETS), default=list(FLOW_PRESETS),
+                key="fcmp_equations",
+            )
+            extra_expr = st.text_input(
+                "Additional expression (optional)", value="", key="fcmp_expression",
+                help="e.g. -eta*tanh(kappa - kbar)*w",
+            )
+            equations = {name: name for name in chosen_eqs}
+            if extra_expr.strip():
+                equations[extra_expr.strip()] = extra_expr.strip()
+            can_run = can_run and bool(equations)
+
+        with st.expander("Flow settings", icon=":material/tune:"):
+            st.caption("Flow mode, iterations, step, convergence and surgery are shared by both flow tabs.")
+            delta = st.number_input("Convergence δ", 1e-10, 1.0, 1e-5,
+                                     format="%.2e", key="delta",
+                                     help="Stop early when RC(max)−RC(min) < δ")
+
+            st.markdown("**Graph surgery**")
+            surgery_name = st.selectbox(
+                "Type", ["no_surgery", "surgery", "surgery_n"], key="surgery_type",
+                help=("surgery: remove top *fraction* of edges by weight.\n"
+                      "surgery_n: remove top *N* edges by weight."),
+                format_func={"no_surgery": "No surgery", "surgery": "Cut a fraction",
+                             "surgery_n": "Cut a fixed number"}.get,
+            )
+
+            surgery_portion  = 0.02
+            surgery_interval = 10
+            if surgery_name == "surgery":
+                surgery_portion  = st.slider("Cut fraction", 0.001, 0.5, 0.02, format="%.3f", key="cut_fraction")
+                surgery_interval = st.slider("Every N iterations", 1, 50, 10, key="surgery_interval")
+            elif surgery_name == "surgery_n":
+                max_cut = G_input.number_of_edges()
+                max_cut = max(1, min(max_cut, 200))
+                surgery_portion  = int(st.number_input(
+                    "Cut N edges", 1, max_cut, 1, step=1, key="cut_count",
+                    help=f"Capped at the graph's edge count ({max_cut})."))
+                surgery_interval = st.slider("Every N iterations", 1, 50, 10, key="surgery_interval")
+
+        if surgery_name != "no_surgery":
+            cut = (f"{surgery_portion:.1%} of edges" if surgery_name == "surgery"
+                   else f"{surgery_portion} edge{'s' if surgery_portion != 1 else ''}")
+            interval = "iteration" if surgery_interval == 1 else f"{surgery_interval} iterations"
+            st.caption(f"Surgery removes {cut} every {interval}.")
+
+    if not methods_tab.open:
+        _CURVATURE_LATEX = {
+            "lin_lu_yau": r"\kappa(x,y) = \lim_{\alpha\to 1} "
+                          r"\frac{\kappa_\alpha(x,y)}{1-\alpha} "
+                          r"= \inf_{f \in \mathcal{F}_{xy}} \nabla_{xy} Lf",
+            "ollivier": r"\kappa_\alpha(x,y) = 1 - "
+                        r"\frac{W_1(\mu_x^\alpha,\, \mu_y^\alpha)}{d(x,y)}",
+            "eidi_jost": r"\kappa(x,y) = 1 - "
+                         r"\frac{W_1\big(\mu_{x}^{\mathrm{in}},\,"
+                         r"\mu_{y}^{\mathrm{out}}\big)}{d(x,y)}",
+            "forman_node_weighted": r"\kappa(e) = m_x + m_y - \sum_{z \in \{x,y\}}"
+                                    r"\sum_{e' \in \delta(z)\setminus e} m_z \sqrt{w_e / w_{e'}}",
+            "augmented_forman_node_weighted": r"\kappa(e) = m_x + m_y - \sum_{z \in \{x,y\}}"
+                                              r"\sum_{e' \in \delta(z)\setminus(e \cup R_z(e))}"
+                                              r" m_z \sqrt{w_e / w_{e'}}"
+                                              r" + \sum_{f \ni e} \frac{w_e^2}{\phi}",
+            "forman_directed": r"\kappa(x,y) = m_x + m_y - \sum_{e' \in \delta^-(x)} m_x"
+                               r"\sqrt{w_e / w_{e'}} - \sum_{e' \in \delta^+(y)} m_y"
+                               r"\sqrt{w_e / w_{e'}}",
+            "augmented_forman_directed": r"\kappa(x,y) = m_x + m_y"
+                                         r" - \sum_{e' \in \delta^-(x)\setminus R(e)} m_x"
+                                         r"\sqrt{w_e / w_{e'}}"
+                                         r" - \sum_{e' \in \delta^+(y)\setminus R(e)} m_y"
+                                         r"\sqrt{w_e / w_{e'}}"
+                                         r" + \sum_{t \in \mathcal{F}^{\to}(e)} \frac{w_e^2}{\phi}",
+        }
+        with st.expander("Mathematical definition", icon=":material/functions:"):
+            st.caption(describe_spec(spec))
+            if "kernel" in curvature_params or curvature_method in _CURVATURE_LATEX:
+                if is_directed_input:
+                    st.markdown("**Directed graph** — κ(x→y) and κ(y→x) can differ.")
+                    if kernel_str == "out":
+                        st.latex(r"P(x,z) = \frac{w_{xz}}{\sum_{u:\, x\to u} w_{xu}}"
+                                 r", \quad z \in N^{\mathrm{out}}(x)")
+                    elif kernel_str == "in":
+                        st.latex(r"P'(x,z) = \frac{w_{zx}}{\sum_{u:\, u\to x} w_{ux}}"
+                                 r", \quad z \in N^{\mathrm{in}}(x)")
+                    elif "kernel" in curvature_params:
+                        st.latex(r"\mathcal{P}(x,z) = \beta(x)\, P(x,z) "
+                                 r"+ (1-\beta(x))\, P'(x,z)")
+                else:
+                    st.markdown("**Undirected graph** — curvature is symmetric: "
+                                "κ(x,y) = κ(y,x)")
+                    st.latex(r"P(x,z) = \frac{w_{xz}}{\sum_{u \sim x} w_{xu}}")
+
+            if curvature_method in _CURVATURE_LATEX:
+                st.latex(_CURVATURE_LATEX[curvature_method])
+            else:
+                st.markdown(f"**{spec.label}** — {spec.description or 'no description'}")
+
+            if flow_tab.open:
+                if flow_mode == "Evolve weight, distance fixed":
+                    st.markdown("**Weight** $w$ evolves; **distance** $d$ is fixed.")
+                elif flow_mode == "Evolve distance, weight fixed":
+                    st.markdown("**Distance** $d$ evolves; **weight** $w$ is fixed.")
+                else:
+                    st.markdown("One coupled attribute acts as both $w$ and $d$.")
+
+                q_next, q_now = f"{_q}_e^{{t+1}}", f"{_q}_e^t"
+                if flow_label.startswith("Normalized"):
+                    st.latex(rf"{q_next} = {q_now} - s \cdot {q_now} "
+                             r"\cdot (\kappa_e^t - \bar{\kappa}^t)")
+                elif flow_label == "Unnormalized":
+                    st.latex(rf"{q_next} = {q_now} - s \cdot \kappa_e^t \cdot {q_now}")
+                elif flow_label == "Additive":
+                    st.latex(rf"{q_next} = {q_now} - s "
+                             r"\cdot (\kappa_e^t - \bar{\kappa}^t)")
+                elif flow_eq is not None:
+                    st.latex(rf"{q_next} = {q_now} + \Delta {_q}, \quad \Delta {_q} = "
+                             + _expr_to_latex(latex_to_expr(expr)))
+
+    # A distinct key prevents a click queued on one tab from starting another job.
+    run_key = ("cur_run", "cmp_run", "run_flow", "fcmp_run")[tabs.index(active_tab)]
+    run = st.button("Run", key=run_key, type="primary", icon=":material/play_arrow:",
+                    disabled=not can_run)
+
+    if curvature_tab.open:
+        current_cur_signature = (
+            current_graph_signature,
+            curvature_method,
+            scope,
+            _freeze(curvature_params),
+            processes,
+            weight_attr,
+            distance_attr,
+        )
+        if (
+            st.session_state.cur_values is not None
+            and st.session_state.cur_signature != current_cur_signature
+        ):
+            st.session_state.cur_values = None
+            st.session_state.cur_graph = None
+            st.session_state.cur_scope_done = None
+            st.session_state.cur_resolved = None
+            st.session_state.cur_signature = None
+        if run:
+            try:
+                with st.spinner(f"Computing {scope.lower()}…"):
+                    if scope == "Edges":
+                        H = G_input.copy()
+                        result = compute_curvature(
+                            H, request, semantics=ui_semantics,
+                            proc=processes, annotate=True,
+                        )
+                        st.session_state.cur_graph = H
+                    else:
+                        n_all = list(G_input.nodes())
+                        pairs = (
+                            [(x, y) for x in n_all for y in n_all if x != y]
+                            if G_input.is_directed() else
+                            [(n_all[i], n_all[j]) for i in range(len(n_all))
+                             for j in range(i + 1, len(n_all))]
+                        )
+                        result = compute_pair_curvature(
+                            G_input, request, pairs, semantics=ui_semantics,
+                            proc=processes,
+                        )
+                        st.session_state.cur_graph = None
+                st.session_state.cur_values = dict(result.values)
+                st.session_state.cur_resolved = result.resolved.to_dict()
+                st.session_state.cur_scope_done = scope
+                st.session_state.cur_signature = current_cur_signature
+            except Exception as ex:
+                st.session_state.cur_values = None
+                st.session_state.cur_resolved = None
+                st.session_state.cur_signature = None
+                st.error(computation_error(ex))
+
+        values = st.session_state.get("cur_values")
+        if values == {}:
+            st.info("No curvature values were returned for this selection.")
+        if values:
+            done_scope = st.session_state.get("cur_scope_done", "Edges")
+            vals = list(values.values())
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("count", f"{len(vals):,}")
+            m2.metric("min", f"{min(vals):.4f}")
+            m3.metric("max", f"{max(vals):.4f}")
+            m4.metric("mean", f"{sum(vals) / len(vals):.4f}")
+
+            cur_graph = st.session_state.get("cur_graph")
+            if done_scope == "Edges" and cur_graph is not None:
+                left, histogram = st.columns(2)
+                with left:
+                    fig, ax = plt.subplots(figsize=(5.2, 4.4))
+                    viz.plot_graph(cur_graph, pos=nx.spring_layout(cur_graph, seed=42),
+                                   ax=ax, weight_attr=weight_attr, colorbar=True,
+                                   show_labels=cur_graph.number_of_edges() <= 16)
+                    fig.tight_layout()
+                    st.pyplot(fig, width="stretch")
+                    plt.close(fig)
+            else:
+                histogram = st.container(width=560)
+            with histogram:
+                fig, ax = plt.subplots(figsize=(5.2, 4.4))
+                viz.plot_curvature_histogram(vals, ax=ax, color=spec.color or None)
+                ax.set_ylabel("edges" if done_scope == "Edges" else "pairs")
+                fig.tight_layout()
+                st.pyplot(fig, width="stretch")
+                plt.close(fig)
+
+            resolved_record = st.session_state.get("cur_resolved")
+            if resolved_record:
+                with st.expander("Resolved configuration", icon=":material/settings:"):
+                    st.json(resolved_record)
+            rows = [{"source": u, "target": v, "kappa": k}
+                    for (u, v), k in values.items()]
+            rows.sort(key=lambda r: r["kappa"])
+            st.dataframe(rows, width="stretch", hide_index=True, height=240)
+
+            buf = io.StringIO()
+            writer = csv.DictWriter(buf, fieldnames=["source", "target", "kappa"])
+            writer.writeheader()
+            writer.writerows(rows)
+            st.download_button(
+                "Download curvature CSV", data=buf.getvalue(),
+                file_name=f"curvature_{curvature_method}_{done_scope.replace(' ', '_').lower()}.csv",
+                mime="text/csv", key="cur_dl",
+            )
+
+
+    elif methods_tab.open:
+        current_cmp_signature = (
+            current_graph_signature,
+            tuple(chosen),
+            processes,
+            weight_attr,
+            distance_attr,
+        )
+        if (
+            st.session_state.cmp is not None
+            and st.session_state.cmp_signature != current_cmp_signature
+        ):
+            st.session_state.cmp = None
+            st.session_state.cmp_signature = None
+        if run:
+            with st.spinner(f"Computing {len(chosen)} definitions…"):
+                st.session_state.cmp = compare_curvature(
+                    G_input,
+                    requests=[CurvatureRequest(name, label=name) for name in chosen],
+                    semantics=ui_semantics,
+                    proc=processes,
+                )
+                st.session_state.cmp_signature = current_cmp_signature
+
+        cmp = st.session_state.get("cmp")
+        if cmp is not None:
+            st.markdown("**Applicability and distribution**")
+            st.dataframe(display_summary(cmp), width="stretch", hide_index=True)
+
+            agreement = cmp.agreement()
+            if agreement:
+                st.markdown("**Pairwise agreement** (on edges both could compute)")
+                st.dataframe(agreement, width="stretch", hide_index=True)
+
+            if any(run.ok for run in cmp.runs):
+                fig = viz.plot_curvature_comparison(cmp)
+                st.pyplot(fig, width="stretch")
+                plt.close(fig)
+
+                st.download_button(
+                    "Download comparison CSV",
+                    data=cmp.csv_text(),
+                    file_name="curvature_comparison.csv",
+                    mime="text/csv",
+                    key="cmp_dl",
+                )
+
+    elif equations_tab.open:
         ui_surgery = None if surgery_name == "no_surgery" else {
             "name": surgery_name, "portion": surgery_portion, "interval": surgery_interval,
         }
         current_fcmp_signature = (
             current_graph_signature, curvature_method, _freeze(curvature_params),
             tuple(equations), flow_mode, int(iterations), float(step), float(delta),
-            _freeze(ui_surgery), int(fcmp_proc),
+            _freeze(ui_surgery), processes,
         )
         if (
             st.session_state.fcmp is not None
@@ -1216,13 +1237,12 @@ if G_input is not None and input_error is None:
         ):
             st.session_state.fcmp = None
             st.session_state.fcmp_signature = None
-        if st.button("Compare equations", key="fcmp_run",
-                     disabled=not equations or bool(flow_not_applicable)):
+        if run:
             with st.spinner(f"Running {len(equations)} flows…"):
                 st.session_state.fcmp = compare_flow(
                     G_input, equations,
-                    curvature=CurvatureRequest(curvature_method, curvature_params),
-                    semantics=ui_semantics, evolve=evolve, proc=int(fcmp_proc),
+                    curvature=request,
+                    semantics=ui_semantics, evolve=evolve, proc=processes,
                     iterations=int(iterations), step=float(step), delta=float(delta),
                     surgery=ui_surgery,
                 )
@@ -1230,467 +1250,436 @@ if G_input is not None and input_error is None:
 
         fcmp = st.session_state.get("fcmp")
         if fcmp is not None:
-            st.dataframe(fcmp.summary(), width="stretch", hide_index=True)
+            st.dataframe(display_summary(fcmp), width="stretch", hide_index=True)
             if any(run.ok for run in fcmp.runs):
                 fig = viz.plot_convergence_comparison(fcmp)
                 st.pyplot(fig, width="stretch")
                 plt.close(fig)
                 st.download_button(
-                    "⬇  Download convergence comparison CSV", data=fcmp.csv_text(),
+                    "Download convergence comparison CSV", data=fcmp.csv_text(),
                     file_name="flow_comparison.csv", mime="text/csv", key="fcmp_dl",
                 )
 
-if run_btn and G_input is not None:
-    # ── Run ───────────────────────────────────────────────────────────────────
-    st.session_state.sim  = None
-    st.session_state.done = False
-
-    surgery_cfg = {
-        'name': surgery_name,
-        'portion': surgery_portion,
-        'interval': surgery_interval,
-    }
-
-    sim = RicciFlowSimulator(G_input,
-                             curvature=CurvatureRequest(curvature_method, curvature_params),
-                             flow_equation=flow_eq, evolve=evolve,
-                             proc=int(flow_proc), semantics=ui_semantics)
-
-    status_box   = st.status("Running Ricci flow…", expanded=True)
-    progress_bar = st.progress(0, text="Computing initial curvature…")
-    log_lines    = []
-    log_ph       = st.empty()
-
-    def on_progress(i, total, diff):
-        pct = (i + 1) / total
-        progress_bar.progress(pct,
-                              text=f"Iteration {i+1}/{total} · RC diff {diff:.6f}")
-        log_lines.append(f"  {i+1:>4d}  RC diff = {diff:.8f}")
-        if len(log_lines) > 10:
-            log_lines.pop(0)
-        log_ph.code('\n'.join(log_lines), language=None)
-
-    try:
-        sim.run(
-            iterations=iterations,
-            step=step,
-            delta=delta,
-            surgery=surgery_cfg,
-            progress_callback=on_progress,
-            verbose=False,
+    elif flow_tab.open:
+        flow_expression = expr if flow_label == "Custom (expression)" else flow_label
+        current_sim_signature = (
+            current_graph_signature,
+            curvature_method,
+            _freeze(curvature_params),
+            processes,
+            flow_mode,
+            flow_expression,
+            int(iterations),
+            float(step),
+            float(delta),
+            surgery_name,
+            _freeze(surgery_portion),
+            int(surgery_interval),
         )
-        n_done = sim.result.iterations_completed
-        reason = sim.termination_reason
-        stopped = ABNORMAL_STOPS.get(reason)
-        icon = "⚠️" if stopped else "✅"
-        verb = stopped[0] if stopped else "Finished"
-        status_box.update(
-            label=(f"{icon} {verb} — {n_done} iteration"
-                   f"{'s' if n_done != 1 else ''} · {reason}"),
-            state="error" if stopped else "complete", expanded=False,
-        )
-        progress_bar.empty()
-        log_ph.empty()
-        # The explanation is shown with the results: anything drawn here is
-        # cleared by the st.rerun() below.
-    except Exception as ex:
-        status_box.update(label="❌ Error during simulation", state="error")
-        # A diverging flow or an out-of-range step is an ordinary, actionable
-        # outcome, not a crash: the engine's message already names the offending
-        # iteration, the largest step that would have worked, and whether a
-        # smaller step would help at all. Show that, and keep the traceback for
-        # the genuinely unexpected cases behind a fold.
-        st.error(str(ex))
-        with st.expander("Technical details"):
-            st.exception(ex)
-        st.stop()
+        if (
+            st.session_state.sim is not None
+            and st.session_state.sim_signature != current_sim_signature
+        ):
+            st.session_state.sim = None
+            st.session_state.pos = None
+            st.session_state.done = False
+            st.session_state.sim_signature = None
 
-    if sim.initial_graph is None or not sim.snapshots:
-        st.error("Flow terminated before producing any snapshots — "
-                 "check that the input graph has non-zero edge weights.")
-        st.stop()
+        if run:
+            st.session_state.sim  = None
+            st.session_state.done = False
 
-    pos = nx.spring_layout(sim.initial_graph, seed=42)
-    st.session_state.sim  = sim
-    st.session_state.pos  = pos
-    st.session_state.done = True
-    st.session_state.sim_signature = current_sim_signature
-    st.rerun()
-
-
-# ── Results ───────────────────────────────────────────────────────────────────
-if st.session_state.done and st.session_state.sim is not None:
-    sim       = st.session_state.sim
-    pos       = st.session_state.pos
-    snapshots = sim.snapshots
-    n_snaps   = len(snapshots)
-    # The quantity the flow evolved: the weight, or the distance when the
-    # distance evolves. Every "w" display below reads this attribute.
-    q_attr = sim.result.evolving_attr or sim.weight
-    q_role = sim.result.evolve or "weight"
-    q_sym  = "d" if q_role == "distance" else "w"
-
-    stopped = ABNORMAL_STOPS.get(sim.termination_reason)
-    if stopped:
-        st.warning(stopped[1])
-        if sim.result.diagnosis:
-            st.code(sim.result.diagnosis, language=None)
-
-    # Summary metrics
-    rc_init  = list(nx.get_edge_attributes(sim.initial_graph, 'ricciCurvature').values())
-    rc_final = list(nx.get_edge_attributes(sim.result_graph,  'ricciCurvature').values())
-    q_final  = list(nx.get_edge_attributes(sim.result_graph,  q_attr).values())
-
-    def _range(vals: list[float]) -> str:
-        return f"[{min(vals):.3f}, {max(vals):.3f}]" if vals else "—"
-
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
-    m1.metric("Iterations",      sim.result.iterations_completed)
-    m2.metric("Final RC diff",
-              f"{max(rc_final) - min(rc_final):.2e}" if rc_final else "undefined")
-    m3.metric("Stopped because", sim.termination_reason or "—")
-    m4.metric("Initial RC range", _range(rc_init))
-    m5.metric("Final RC range",   _range(rc_final))
-    m6.metric(f"Final {q_role} range", _range(q_final))
-    st.divider()
-
-    # Tabs
-    tab_snap, tab_conv, tab_edges, tab_dist, tab_export = st.tabs([
-        "🔍 Snapshot Viewer",
-        "📈 Convergence",
-        "📉 Edge trajectories",
-        "📊 Distributions",
-        "💾 Export",
-    ])
-
-    # ── Snapshot viewer ───────────────────────────────────────────────────────
-    with tab_snap:
-        col_ctrl, col_graph = st.columns([1, 2.8])
-
-        with col_ctrl:
-            # A run that stopped on its first update has only the input state,
-            # and a slider needs two distinct ends.
-            if n_snaps > 1:
-                snap_idx = st.slider(
-                    "Iteration", 0, n_snaps - 1, 0,
-                    key="snap_slider",
-                    help="Drag to scrub through the Ricci flow.",
-                )
-            else:
-                snap_idx = 0
-                st.caption("Only the input state was committed.")
-            G_snap   = snapshots[snap_idx]
-            rc_snap  = list(nx.get_edge_attributes(G_snap, 'ricciCurvature').values())
-            q_snap   = list(nx.get_edge_attributes(G_snap, q_attr).values())
-
-            st.markdown(f"**Iteration {snap_idx}**")
-            if rc_snap:
-                st.metric("RC min",  f"{min(rc_snap):.5f}")
-                st.metric("RC max",  f"{max(rc_snap):.5f}")
-                st.metric("RC mean", f"{np.mean(rc_snap):.5f}")
-                if snap_idx > 0 and snap_idx - 1 < len(sim.convergence):
-                    st.metric("RC diff", f"{sim.convergence[snap_idx-1]:.2e}")
-            elif snap_idx == n_snaps - 1 and sim.termination_reason == "exhausted":
-                st.metric("RC diff", "undefined")
-                st.caption("Surgery removed every edge; this is exhaustion, not convergence.")
-            if q_snap:
-                st.markdown("---")
-                st.metric(f"{q_sym} min",  f"{min(q_snap):.5f}")
-                st.metric(f"{q_sym} max",  f"{max(q_snap):.5f}")
-                st.metric(f"{q_sym} mean", f"{np.mean(q_snap):.5f}")
-            st.markdown("---")
-            st.caption(f"Nodes: {G_snap.number_of_nodes()} · "
-                       f"Edges: {G_snap.number_of_edges()}")
-            show_labels = st.checkbox("Edge labels", value=True)
-
-        with col_graph:
-            # Compute a global RC range for a consistent colorbar
-            all_rc = [v for G in snapshots
-                      for v in nx.get_edge_attributes(G, 'ricciCurvature').values()]
-            abs_max = max(abs(min(all_rc, default=1)), abs(max(all_rc, default=1)), 1e-6)
-            norm    = mcolors.TwoSlopeNorm(vmin=-abs_max, vcenter=0, vmax=abs_max)
-            cmap    = cm.RdBu_r
-
-            # Edges are coloured on the same scale as the colorbar, so a
-            # colour means the same curvature in every iteration.
-            fig, ax = plt.subplots(figsize=(7, 5.5))
-            viz.plot_graph(G_snap, pos=pos, ax=ax,
-                           title=f"Iteration {snap_idx}", weight_attr=q_attr,
-                           show_labels=show_labels, colorbar=False, norm=norm)
-            sm = cm.ScalarMappable(cmap=cmap, norm=norm)
-            sm.set_array([])
-            fig.colorbar(sm, ax=ax, fraction=0.025, pad=0.02, label="Ricci Curvature")
-            fig.tight_layout()
-            st.pyplot(fig, width="stretch")
-            plt.close(fig)
-
-    # ── Convergence ───────────────────────────────────────────────────────────
-    with tab_conv:
-        log_y = st.checkbox("Log scale", value=False)
-        fig   = viz.plot_convergence(sim.convergence, log_scale=log_y)
-        st.pyplot(fig, width="stretch")
-        plt.close(fig)
-
-    # ── Distributions ─────────────────────────────────────────────────────────
-    with tab_edges:
-        # Every value shown here comes from the package's trajectory API, which
-        # reads kappa and the evolving quantity from the same committed state.
-        all_traj = extract_edge_trajectories(sim.result)
-        directed = all_traj.directed
-        edge_options = list(all_traj.edges)
-        n_edges = len(edge_options)
-        role_label = all_traj.quantity_label("evolving_quantity")
-
-        def trajectory_score(edge):
-            present = [v for v in all_traj.evolving_quantity[edge] if v is not None]
-            span = max(present) - min(present) if present else 0.0
-            return not all_traj.present[edge][-1], span
-
-        default_edges = (
-            edge_options if n_edges <= 12
-            else sorted(edge_options, key=trajectory_score, reverse=True)[:8]
-        )
-
-        st.caption(
-            "Each point is one committed flow state (0 is the input). A line stops "
-            "when surgery removes that edge; missing edges are never plotted as zero."
-        )
-        c_scope, c_quantity = st.columns([1.3, 1])
-        with c_scope:
-            scope = st.radio(
-                "Edges to draw",
-                ["All edges", "Selected edges", "Random sample"],
-                index=0 if n_edges <= TRAJECTORY_EDGE_LIMIT else 1,
-                horizontal=True,
-                key="trajectory_scope",
-                help=(
-                    f"Graphs with more than {TRAJECTORY_EDGE_LIMIT} edges start on "
-                    "'Selected edges' so hundreds of traces are not drawn by default."
-                ),
-            )
-        with c_quantity:
-            quantity = st.segmented_control(
-                "Quantity",
-                ["Curvature", role_label.capitalize(), "Both"],
-                default="Both",
-                key="trajectory_quantity",
-            )
-        selected_edges = st.multiselect(
-            "Edges",
-            edge_options,
-            default=default_edges,
-            format_func=all_traj.edge_label,
-            key="trajectory_edges",
-            disabled=scope != "Selected edges",
-            help=(
-                "Used when 'Selected edges' is chosen. On larger graphs the default "
-                "is the eight edges with the largest change, prioritising edges "
-                "removed by surgery."
-            ),
-        )
-        if scope == "Random sample":
-            sample_size = st.number_input(
-                "Sample size", min_value=1, max_value=n_edges,
-                value=min(TRAJECTORY_EDGE_LIMIT, n_edges), step=1,
-                key="trajectory_sample_size",
-                help="A fixed-seed sample, so it does not change between reruns.",
-            )
-            shown_edges = random.Random(0).sample(edge_options, int(sample_size))
-        elif scope == "Selected edges":
-            shown_edges = list(selected_edges)
-        else:
-            shown_edges = edge_options
-
-        c_hl, c_group = st.columns(2)
-        with c_hl:
-            highlight_choice = st.multiselect(
-                "Highlight", edge_options, default=None,
-                format_func=all_traj.edge_label, key="trajectory_highlight",
-                help="Drawn bold on top and named in the legend.",
-            )
-        G0 = sim.initial_graph
-        flow_attrs = {"ricciCurvature", "original_RC", sim.weight, sim.distance}
-        group_attrs = sorted({
-            key for _, _, data in G0.edges(data=True) for key in data
-            if key not in flow_attrs
-            and len({_freeze(d.get(key)) for _, _, d in G0.edges(data=True)}) <= 12
-        })
-        with c_group:
-            group_attr = st.selectbox(
-                "Group by edge attribute", ["(none)", *group_attrs],
-                key="trajectory_group_attr",
-                help="Categorical edge attributes of the input graph (at most 12 values).",
-            )
-        c_ind, c_agg = st.columns(2)
-        show_individual = c_ind.checkbox(
-            "Show individual trajectories", value=True, key="trajectory_individual"
-        )
-        aggregate = c_agg.checkbox(
-            "Mean by group", value=False, key="trajectory_aggregate",
-            help="One mean line per group (all drawn edges if no grouping), over "
-                 "the edges still present in each state.",
-        )
-        groups = None
-        if group_attr != "(none)":
-            groups = {
-                (u, v): str(data[group_attr])
-                for u, v, data in G0.edges(data=True) if group_attr in data
+            surgery_cfg = {
+                'name': surgery_name,
+                'portion': surgery_portion,
+                'interval': surgery_interval,
             }
 
-        shown_set = set(shown_edges)
-        highlight = [e for e in highlight_choice if e in shown_set]
-        if len(highlight) < len(highlight_choice):
-            st.info(
-                f"{len(highlight_choice) - len(highlight)} highlighted edge(s) are "
-                "not among the edges being drawn and are not shown."
-            )
+            sim = RicciFlowSimulator(G_input,
+                                     curvature=request,
+                                     flow_equation=flow_eq, evolve=evolve,
+                                     proc=processes, semantics=ui_semantics)
 
-        too_many = show_individual and len(shown_edges) > TRAJECTORY_EDGE_LIMIT
-        if too_many:
-            st.info(
-                f"{len(shown_edges)} edges are selected, more than the "
-                f"{TRAJECTORY_EDGE_LIMIT} individual trajectories drawn at once. "
-                "Individual lines are hidden: select or sample fewer edges, "
-                "highlight the edges of interest, or turn on 'Mean by group'."
-            )
-        draw_individual = show_individual and not too_many
+            status_box   = st.status("Running Ricci flow…", expanded=True)
+            progress_bar = st.progress(0, text="Computing initial curvature…")
+            log_lines    = []
+            log_ph       = st.empty()
 
-        if not shown_edges:
-            st.info("Select at least one edge to draw its trajectory.")
-        elif not (draw_individual or aggregate or highlight):
-            st.info("Nothing to draw: show individual trajectories, highlight "
-                    "edges, or turn on 'Mean by group'.")
-        else:
-            wanted = {
-                "Curvature": ["curvature"],
-                "Both": ["curvature", "evolving_quantity"],
-            }.get(quantity, ["evolving_quantity"])
-            fig, axes = plt.subplots(1, len(wanted), figsize=(5.2 * len(wanted), 3.4),
-                                     squeeze=False)
-            for ax, q in zip(axes[0], wanted):
-                viz.plot_edge_trajectories(
-                    sim.result, quantity=q, edges=shown_edges, groups=groups,
-                    aggregate=aggregate, show_individual=draw_individual,
-                    highlight_edges=highlight, ax=ax,
+            def on_progress(i, total, diff):
+                pct = (i + 1) / total
+                progress_bar.progress(pct,
+                                      text=f"Iteration {i+1}/{total} · RC diff {diff:.6f}")
+                log_lines.append(f"  {i+1:>4d}  RC diff = {diff:.8f}")
+                if len(log_lines) > 10:
+                    log_lines.pop(0)
+                log_ph.code('\n'.join(log_lines), language=None)
+
+            try:
+                sim.run(
+                    iterations=iterations,
+                    step=step,
+                    delta=delta,
+                    surgery=surgery_cfg,
+                    progress_callback=on_progress,
+                    verbose=False,
                 )
-            fig.tight_layout()
-            st.pyplot(fig, width="stretch")
-            plt.close(fig)
+                n_done = sim.result.iterations_completed
+                reason = sim.termination_reason
+                stopped = ABNORMAL_STOPS.get(reason)
+                icon = "⚠️" if stopped else "✅"
+                verb = stopped[0] if stopped else "Finished"
+                status_box.update(
+                    label=(f"{icon} {verb} — {n_done} iteration"
+                           f"{'s' if n_done != 1 else ''} · {reason}"),
+                    state="error" if stopped else "complete", expanded=False,
+                )
+                progress_bar.empty()
+                log_ph.empty()
+            except Exception as ex:
+                status_box.update(label="Simulation stopped", state="error")
+                st.error(computation_error(ex))
+                st.stop()
 
-        if shown_edges:
-            export = extract_edge_trajectories(sim.result, edges=shown_edges, groups=groups)
-            buffer = io.StringIO()
-            save_edge_trajectories_csv(export, buffer)
-            st.download_button(
-                "Download displayed trajectories",
-                data=buffer.getvalue(),
-                file_name="edge_trajectories.csv",
-                mime="text/csv",
-                icon=":material/download:",
-                key="trajectory_download",
-            )
+            if sim.initial_graph is None or not sim.snapshots:
+                st.error("Flow terminated before producing any snapshots — "
+                         "check that the input graph has non-zero edge weights.")
+                st.stop()
 
-    # ── Distributions ───────────────────────────────────────────────────────────────────────────
-    with tab_dist:
-        dist_steps = sorted(set([
-            0, n_snaps // 4, n_snaps // 2, 3 * n_snaps // 4, n_snaps - 1
-        ]))
-
-        st.markdown("#### Ricci Curvature")
-        fig = viz.plot_curvature_distribution(snapshots, steps=dist_steps)
-        st.pyplot(fig, width="stretch")
-        plt.close(fig)
-
-        st.markdown(f"#### Edge {q_role.capitalize()}")
-        fig = viz.plot_weight_distribution(snapshots, steps=dist_steps, weight_attr=q_attr)
-        st.pyplot(fig, width="stretch")
-        plt.close(fig)
-
-    # ── Export ────────────────────────────────────────────────────────────────
-    with tab_export:
-        st.markdown("### Download")
-
-        col_a, col_b = st.columns(2)
-
-        with col_a:
-            # Final graph as GEXF
-            with tempfile.NamedTemporaryFile(suffix='.gexf', delete=False) as tmp:
-                nx.write_gexf(sim.result_graph, tmp.name)
-                gexf_path = tmp.name
-            with open(gexf_path, 'rb') as f:
-                gexf_bytes = f.read()
-            os.unlink(gexf_path)
-            st.download_button(
-                "⬇ Final graph (.gexf)",
-                data=gexf_bytes,
-                file_name="ricci_flow_result.gexf",
-                mime="application/octet-stream",
-                width="stretch",
-            )
-
-        with col_b:
-            # Convergence CSV
-            conv_csv = "iteration,rc_diff\n" + "\n".join(
-                f"{i+1},{v}" for i, v in enumerate(sim.convergence)
-            )
-            st.download_button(
-                "⬇ Convergence data (.csv)",
-                data=conv_csv,
-                file_name="convergence.csv",
-                mime="text/csv",
-                width="stretch",
-            )
-
-        st.divider()
-        st.markdown("### Generate animation")
-        c_fps, c_labels = st.columns(2)
-        with c_fps:
-            fps = st.slider("FPS", 1, 15, 5)
-        with c_labels:
-            anim_labels = st.checkbox("Show edge labels", value=False)
-
-        if st.button("🎬 Generate GIF", width="stretch"):
-            with st.spinner("Rendering frames…"):
-                with tempfile.NamedTemporaryFile(suffix='.gif', delete=False) as tmp:
-                    gif_path = tmp.name
-                viz.save_animation(snapshots, gif_path, pos=pos, weight_attr=q_attr,
-                                   fps=fps, show_labels=anim_labels)
-                with open(gif_path, 'rb') as f:
-                    gif_bytes = f.read()
-                os.unlink(gif_path)
-            st.download_button(
-                "⬇ Download animation (.gif)",
-                data=gif_bytes,
-                file_name="ricci_flow.gif",
-                mime="image/gif",
-                width="stretch",
-            )
+            pos = nx.spring_layout(sim.initial_graph, seed=42)
+            st.session_state.sim  = sim
+            st.session_state.pos  = pos
+            st.session_state.done = True
+            st.session_state.sim_signature = current_sim_signature
+            st.rerun()
 
 
-# ── Empty state ───────────────────────────────────────────────────────────────
-elif not st.session_state.done:
-    if G_input is not None and input_error is None:
-        st.markdown("### Graph Preview")
-        pos_preview = nx.spring_layout(G_input, seed=42)
-        fig, ax = plt.subplots(figsize=(7, 5))
-        small = G_input.number_of_nodes() <= 30
-        viz.plot_graph(G_input, pos=pos_preview, ax=ax, colorbar=False,
-                       show_labels=small,
-                       title=(f"Input graph — "
-                              f"{G_input.number_of_nodes()} nodes, "
-                              f"{G_input.number_of_edges()} edges"))
-        fig.tight_layout()
-        st.pyplot(fig, width="stretch")
-        plt.close(fig)
-        st.info("👈 Set parameters in the sidebar, then click **▶ Run Simulation**.")
-    else:
-        st.info("👈 Choose or define a graph in the sidebar to get started.")
-        st.markdown("""
-**What this app does:**
+        if st.session_state.done and st.session_state.sim is not None:
+            sim       = st.session_state.sim
+            pos       = st.session_state.pos
+            snapshots = sim.snapshots
+            n_snaps   = len(snapshots)
+            q_attr = sim.result.evolving_attr or sim.weight
+            q_role = sim.result.evolve or "weight"
+            q_sym  = "d" if q_role == "distance" else "w"
 
-1. Build any graph (built-in, custom edges, or file upload)
-2. Configure Ricci flow parameters (step size, iterations, optional surgery)
-3. Run the simulation — watch live progress
-4. Explore results interactively: scrub through iterations with a slider, inspect convergence curves, RC & weight distributions
-5. Download the final graph or an animated GIF
-""")
+            stopped = ABNORMAL_STOPS.get(sim.termination_reason)
+            if stopped:
+                st.warning(stopped[1])
+                if sim.result.diagnosis:
+                    diagnosis = sim.result.diagnosis
+                    if sim.termination_reason in {"undefined", "numerical"}:
+                        diagnosis = diagnosis.partition("  underlying error:")[0].rstrip()
+                    st.code(diagnosis, language=None)
+
+            rc_init  = list(nx.get_edge_attributes(sim.initial_graph, 'ricciCurvature').values())
+            rc_final = list(nx.get_edge_attributes(sim.result_graph,  'ricciCurvature').values())
+            q_final  = list(nx.get_edge_attributes(sim.result_graph,  q_attr).values())
+
+            def _range(vals: list[float]) -> str:
+                return f"[{min(vals):.3f}, {max(vals):.3f}]" if vals else "—"
+
+            st.subheader("Simulation results")
+            m1, m2, m3 = st.columns(3)
+            m4, m5, m6 = st.columns(3)
+            m1.metric("Iterations",      sim.result.iterations_completed)
+            m2.metric("Final RC diff",
+                      f"{max(rc_final) - min(rc_final):.2e}" if rc_final else "undefined")
+            m3.metric("Stopped because", sim.termination_reason or "—")
+            m4.metric("Initial RC range", _range(rc_init))
+            m5.metric("Final RC range",   _range(rc_final))
+            m6.metric(f"Final {q_role} range", _range(q_final))
+            st.divider()
+
+            tab_snap, tab_conv, tab_edges, tab_dist, tab_export = st.tabs([
+                "Snapshots",
+                "Convergence",
+                "Edge trajectories",
+                "Distributions",
+                "Export",
+            ])
+
+            with tab_snap:
+                col_ctrl, col_graph = st.columns([1, 2.8])
+
+                with col_ctrl:
+                    # A run that stopped on its first update has only the input state,
+                    # and a slider needs two distinct ends.
+                    if n_snaps > 1:
+                        snap_idx = st.slider(
+                            "Iteration", 0, n_snaps - 1, 0,
+                            key="snap_slider",
+                            help="Drag to scrub through the Ricci flow.",
+                        )
+                    else:
+                        snap_idx = 0
+                        st.caption("Only the input state was committed.")
+                    G_snap   = snapshots[snap_idx]
+                    rc_snap  = list(nx.get_edge_attributes(G_snap, 'ricciCurvature').values())
+                    q_snap   = list(nx.get_edge_attributes(G_snap, q_attr).values())
+
+                    st.markdown(f"**Iteration {snap_idx}**")
+                    if rc_snap:
+                        st.metric("RC min",  f"{min(rc_snap):.5f}")
+                        st.metric("RC max",  f"{max(rc_snap):.5f}")
+                        st.metric("RC mean", f"{np.mean(rc_snap):.5f}")
+                        if snap_idx > 0 and snap_idx - 1 < len(sim.convergence):
+                            st.metric("RC diff", f"{sim.convergence[snap_idx-1]:.2e}")
+                    elif snap_idx == n_snaps - 1 and sim.termination_reason == "exhausted":
+                        st.metric("RC diff", "undefined")
+                        st.caption("Surgery removed every edge; this is exhaustion, not convergence.")
+                    if q_snap:
+                        st.markdown("---")
+                        st.metric(f"{q_sym} min",  f"{min(q_snap):.5f}")
+                        st.metric(f"{q_sym} max",  f"{max(q_snap):.5f}")
+                        st.metric(f"{q_sym} mean", f"{np.mean(q_snap):.5f}")
+                    st.markdown("---")
+                    st.caption(f"Nodes: {G_snap.number_of_nodes()} · "
+                               f"Edges: {G_snap.number_of_edges()}")
+                    show_labels = st.checkbox("Graph labels", value=G_snap.number_of_edges() <= 16)
+
+                with col_graph:
+                    # Keep colors comparable across iterations.
+                    all_rc = [v for G in snapshots
+                              for v in nx.get_edge_attributes(G, 'ricciCurvature').values()]
+                    abs_max = max(abs(min(all_rc, default=1)), abs(max(all_rc, default=1)), 1e-6)
+                    norm    = mcolors.TwoSlopeNorm(vmin=-abs_max, vcenter=0, vmax=abs_max)
+                    cmap    = cm.RdBu_r
+
+                    fig, ax = plt.subplots(figsize=(7, 5.5))
+                    viz.plot_graph(G_snap, pos=pos, ax=ax,
+                                   title=f"Iteration {snap_idx}", weight_attr=q_attr,
+                                   show_labels=show_labels, colorbar=False, norm=norm)
+                    sm = cm.ScalarMappable(cmap=cmap, norm=norm)
+                    sm.set_array([])
+                    fig.colorbar(sm, ax=ax, fraction=0.025, pad=0.02, label="Ricci Curvature")
+                    fig.tight_layout()
+                    st.pyplot(fig, width="stretch")
+                    plt.close(fig)
+
+            with tab_conv:
+                log_y = st.checkbox("Log scale", value=False)
+                fig   = viz.plot_convergence(sim.convergence, log_scale=log_y)
+                st.pyplot(fig, width="stretch")
+                plt.close(fig)
+
+            with tab_edges:
+                all_traj = extract_edge_trajectories(sim.result)
+                directed = all_traj.directed
+                edge_options = list(all_traj.edges)
+                n_edges = len(edge_options)
+                role_label = all_traj.quantity_label("evolving_quantity")
+
+                def trajectory_score(edge):
+                    present = [v for v in all_traj.evolving_quantity[edge] if v is not None]
+                    span = max(present) - min(present) if present else 0.0
+                    return not all_traj.present[edge][-1], span
+
+                default_edges = (
+                    edge_options if n_edges <= 12
+                    else sorted(edge_options, key=trajectory_score, reverse=True)[:8]
+                )
+
+                st.caption(
+                    "Each point is one committed flow state (0 is the input). A line stops "
+                    "when surgery removes that edge; missing edges are never plotted as zero."
+                )
+                c_scope, c_quantity = st.columns([1.3, 1])
+                with c_scope:
+                    scope = st.radio(
+                        "Edges to draw",
+                        ["All edges", "Selected edges", "Random sample"],
+                        index=0 if n_edges <= TRAJECTORY_EDGE_LIMIT else 1,
+                        horizontal=True,
+                        key="trajectory_scope",
+                        help=(
+                            f"Graphs with more than {TRAJECTORY_EDGE_LIMIT} edges start on "
+                            "'Selected edges' so hundreds of traces are not drawn by default."
+                        ),
+                    )
+                with c_quantity:
+                    quantity = st.segmented_control(
+                        "Quantity",
+                        ["Curvature", role_label.capitalize(), "Both"],
+                        default="Both",
+                        key="trajectory_quantity",
+                    )
+                selected_edges = st.multiselect(
+                    "Edges",
+                    edge_options,
+                    default=default_edges,
+                    format_func=all_traj.edge_label,
+                    key="trajectory_edges",
+                    disabled=scope != "Selected edges",
+                    help=(
+                        "Used when 'Selected edges' is chosen. On larger graphs the default "
+                        "is the eight edges with the largest change, prioritising edges "
+                        "removed by surgery."
+                    ),
+                )
+                if scope == "Random sample":
+                    sample_size = st.number_input(
+                        "Sample size", min_value=1, max_value=n_edges,
+                        value=min(TRAJECTORY_EDGE_LIMIT, n_edges), step=1,
+                        key="trajectory_sample_size",
+                        help="A fixed-seed sample, so it does not change between reruns.",
+                    )
+                    shown_edges = random.Random(0).sample(edge_options, int(sample_size))
+                elif scope == "Selected edges":
+                    shown_edges = list(selected_edges)
+                else:
+                    shown_edges = edge_options
+
+                c_hl, c_group = st.columns(2)
+                with c_hl:
+                    highlight_choice = st.multiselect(
+                        "Highlight", edge_options, default=None,
+                        format_func=all_traj.edge_label, key="trajectory_highlight",
+                        help="Drawn bold on top and named in the legend.",
+                    )
+                G0 = sim.initial_graph
+                flow_attrs = {"ricciCurvature", "original_RC", sim.weight, sim.distance}
+                group_attrs = sorted({
+                    key for _, _, data in G0.edges(data=True) for key in data
+                    if key not in flow_attrs
+                    and len({_freeze(d.get(key)) for _, _, d in G0.edges(data=True)}) <= 12
+                })
+                with c_group:
+                    group_attr = st.selectbox(
+                        "Group by edge attribute", ["(none)", *group_attrs],
+                        key="trajectory_group_attr",
+                        help="Categorical edge attributes of the input graph (at most 12 values).",
+                    )
+                c_ind, c_agg = st.columns(2)
+                show_individual = c_ind.checkbox(
+                    "Show individual trajectories", value=True, key="trajectory_individual"
+                )
+                aggregate = c_agg.checkbox(
+                    "Mean by group", value=False, key="trajectory_aggregate",
+                    help="One mean line per group (all drawn edges if no grouping), over "
+                         "the edges still present in each state.",
+                )
+                groups = None
+                if group_attr != "(none)":
+                    groups = {
+                        (u, v): str(data[group_attr])
+                        for u, v, data in G0.edges(data=True) if group_attr in data
+                    }
+
+                shown_set = set(shown_edges)
+                highlight = [e for e in highlight_choice if e in shown_set]
+                if len(highlight) < len(highlight_choice):
+                    st.info(
+                        f"{len(highlight_choice) - len(highlight)} highlighted edge(s) are "
+                        "not among the edges being drawn and are not shown."
+                    )
+
+                too_many = show_individual and len(shown_edges) > TRAJECTORY_EDGE_LIMIT
+                if too_many:
+                    st.info(
+                        f"{len(shown_edges)} edges are selected, more than the "
+                        f"{TRAJECTORY_EDGE_LIMIT} individual trajectories drawn at once. "
+                        "Individual lines are hidden: select or sample fewer edges, "
+                        "highlight the edges of interest, or turn on 'Mean by group'."
+                    )
+                draw_individual = show_individual and not too_many
+
+                if not shown_edges:
+                    st.info("Select at least one edge to draw its trajectory.")
+                elif not (draw_individual or aggregate or highlight):
+                    st.info("Nothing to draw: show individual trajectories, highlight "
+                            "edges, or turn on 'Mean by group'.")
+                else:
+                    wanted = {
+                        "Curvature": ["curvature"],
+                        "Both": ["curvature", "evolving_quantity"],
+                    }.get(quantity, ["evolving_quantity"])
+                    fig, axes = plt.subplots(1, len(wanted), figsize=(5.2 * len(wanted), 3.4),
+                                             squeeze=False)
+                    for ax, q in zip(axes[0], wanted):
+                        viz.plot_edge_trajectories(
+                            sim.result, quantity=q, edges=shown_edges, groups=groups,
+                            aggregate=aggregate, show_individual=draw_individual,
+                            highlight_edges=highlight, ax=ax,
+                        )
+                    fig.tight_layout()
+                    st.pyplot(fig, width="stretch")
+                    plt.close(fig)
+
+                if shown_edges:
+                    export = extract_edge_trajectories(sim.result, edges=shown_edges, groups=groups)
+                    buffer = io.StringIO()
+                    save_edge_trajectories_csv(export, buffer)
+                    st.download_button(
+                        "Download displayed trajectories",
+                        data=buffer.getvalue(),
+                        file_name="edge_trajectories.csv",
+                        mime="text/csv",
+                        icon=":material/download:",
+                        key="trajectory_download",
+                    )
+
+            with tab_dist:
+                dist_steps = sorted(set([
+                    0, n_snaps // 4, n_snaps // 2, 3 * n_snaps // 4, n_snaps - 1
+                ]))
+
+                st.markdown("#### Ricci Curvature")
+                fig = viz.plot_curvature_distribution(snapshots, steps=dist_steps)
+                st.pyplot(fig, width="stretch")
+                plt.close(fig)
+
+                st.markdown(f"#### Edge {q_role.capitalize()}")
+                fig = viz.plot_weight_distribution(snapshots, steps=dist_steps, weight_attr=q_attr)
+                st.pyplot(fig, width="stretch")
+                plt.close(fig)
+
+            with tab_export:
+                st.markdown("### Download")
+
+                col_a, col_b = st.columns(2)
+
+                with col_a:
+                    graph_buffer = io.BytesIO()
+                    nx.write_gexf(sim.result_graph, graph_buffer)
+                    st.download_button(
+                        "Final graph (.gexf)",
+                        data=graph_buffer.getvalue(),
+                        file_name="ricci_flow_result.gexf",
+                        mime="application/octet-stream",
+                        width="stretch",
+                    )
+
+                with col_b:
+                    conv_csv = "iteration,rc_diff\n" + "\n".join(
+                        f"{i+1},{v}" for i, v in enumerate(sim.convergence)
+                    )
+                    st.download_button(
+                        "Convergence data (.csv)",
+                        data=conv_csv,
+                        file_name="convergence.csv",
+                        mime="text/csv",
+                        width="stretch",
+                    )
+
+                st.divider()
+                st.markdown("### Generate animation")
+                c_fps, c_labels = st.columns(2)
+                with c_fps:
+                    fps = st.slider("FPS", 1, 15, 5)
+                with c_labels:
+                    anim_labels = st.checkbox("Show edge labels", value=False)
+
+                if st.button("Generate GIF", width="stretch"):
+                    with st.spinner("Rendering frames…"):
+                        with tempfile.TemporaryDirectory() as directory:
+                            gif_path = Path(directory) / "flow.gif"
+                            viz.save_animation(snapshots, str(gif_path), pos=pos, weight_attr=q_attr,
+                                               fps=fps, show_labels=anim_labels)
+                            gif_bytes = gif_path.read_bytes()
+                    st.download_button(
+                        "Download animation (.gif)",
+                        data=gif_bytes,
+                        file_name="ricci_flow.gif",
+                        mime="image/gif",
+                        width="stretch",
+                    )

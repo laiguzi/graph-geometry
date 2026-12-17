@@ -265,10 +265,7 @@ def test_compare_flow_records_a_failing_equation():
 
 
 # ── sign statistics must not be built on solver residue ──────────────────────
-# Regression: the historical CVXPY/SCS fallback left a ~1e-5 residual while
-# Ollivier returned exact 0.0, so np.sign() of a flat edge disagreed with itself. See
-# RicciFlow-Computation.md, "Sign-derived statistics must apply a solver
-# tolerance".
+# Flat edges can differ by solver residue. Apply a tolerance before taking signs.
 
 
 def _flat(graph):

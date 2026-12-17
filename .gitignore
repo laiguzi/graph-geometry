@@ -28,3 +28,13 @@ results/
 
 # Fetched from SNAP on first use; not redistributed (no licence)
 /data/email_EU_core/
+
+# Local secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+
+.ipynb_checkpoints/
